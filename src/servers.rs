@@ -3,8 +3,8 @@
 //! - a cache server speaking the `@actions/cache` v1 API (`ACTIONS_CACHE_URL`) and the
 //!   cache service v2 API (`ACTIONS_CACHE_SERVICE_V2`, `@actions/cache` 4 and later): Twirp
 //!   JSON calls under `/twirp/github.actions.results.api.v1.CacheService/` at the root of
-//!   `ACTIONS_RESULTS_URL`'s origin, plus Azure-blob-style uploads and plain downloads at
-//!   signed `/cache-v2/` URLs; both APIs share one store, and v2 reads the job's
+//!   `ACTIONS_RESULTS_URL`'s origin, plus Azure-blob-style uploads and downloads (byte ranges,
+//!   `HEAD`) at signed `/cache-v2/` URLs; both APIs share one store, and v2 reads the job's
 //!   `cache-mode` from its runtime token. With the artifact server on, `ACTIONS_RESULTS_URL`
 //!   names the artifact port, which forwards the v2 routes to the cache server's handler; and
 //! - an artifact server speaking the `@actions/artifact` v2 API used by
@@ -294,10 +294,19 @@ struct CacheEntry {
     key: String,
     version: String,
     complete: bool,
+    /// Reservation time, in ms since the epoch.
     created: u64,
-    /// Last restore or upload, in ms; drives garbage collection.
+    /// Last restore or upload, in ms since the epoch; drives garbage collection.
+    /// 0 in index files written before it was recorded.
     #[serde(default)]
     used: u64,
+}
+
+impl CacheEntry {
+    /// How long ago, in ms, the entry was last reserved, uploaded to or restored.
+    fn idle_ms(&self, now: u64) -> u64 {
+        now.saturating_sub(self.used.max(self.created))
+    }
 }
 
 const MINUTE_MS: u64 = 60_000;
@@ -316,7 +325,7 @@ struct CacheStore {
 /// Whether `e` was reserved, uploaded to or restored in the last 5 minutes:
 /// a pending entry used longer ago is abandoned.
 fn recently_used(e: &CacheEntry, now: u64) -> bool {
-    now.saturating_sub(e.used.max(e.created)) < 5 * MINUTE_MS
+    e.idle_ms(now) < 5 * MINUTE_MS
 }
 
 impl CacheStore {
@@ -358,8 +367,8 @@ impl CacheStore {
             .partition(|e| {
                 let recent = recently_used(e, now);
                 let abandoned = !e.complete && !recent;
-                let stale = now.saturating_sub(e.used.max(e.created)) > 7 * DAY_MS
-                    || now.saturating_sub(e.created) > 30 * DAY_MS;
+                let stale =
+                    e.idle_ms(now) > 7 * DAY_MS || now.saturating_sub(e.created) > 30 * DAY_MS;
                 let superseded = e.complete
                     && newest.get(&(e.key.clone(), e.version.clone())) != Some(&e.id)
                     && !recent;
@@ -462,6 +471,31 @@ impl CacheStore {
         Some(id)
     }
 
+    /// `lookup`, counting the hit as a use (which keeps it from `gc`): its id
+    /// and its stored (lowercased) key.
+    fn restore(&mut self, keys: &[String], version: &str) -> Option<(u64, String)> {
+        let (id, key) = self.lookup(keys, version).map(|e| (e.id, e.key.clone()))?;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.used = now();
+        }
+        self.save();
+        Some((id, key))
+    }
+
+    /// The pending v2 reservation of `key` and `version` that `owner` made.
+    fn pending_v2(&self, key: &str, version: &str, owner: &str) -> Option<u64> {
+        let key = key.to_lowercase();
+        self.entries
+            .iter()
+            .find(|e| {
+                !e.complete
+                    && e.key == key
+                    && e.version == version
+                    && self.owners.get(&e.id).map(String::as_str) == Some(owner)
+            })
+            .map(|e| e.id)
+    }
+
     /// Whether `id` is a pending v2 reservation, which the v1 routes leave alone.
     fn reserved_by_v2(&self, id: u64) -> bool {
         self.owners.contains_key(&id)
@@ -481,7 +515,10 @@ impl CacheStore {
         true
     }
 
-    /// Exact key first, then the newest entry whose key starts with a restore key.
+    /// For each of `keys` in order (the primary key first, then the restore
+    /// keys; all case-insensitive): the newest complete entry of `version` with
+    /// exactly that key, else the newest whose key starts with it. So a prefix
+    /// hit on an earlier key wins over an exact hit on a later one, as on GitHub.
     fn lookup(&self, keys: &[String], version: &str) -> Option<&CacheEntry> {
         let usable = |e: &&CacheEntry| e.complete && e.version == version;
         for k in keys.iter().map(|k| k.to_lowercase()) {
@@ -516,8 +553,9 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Random hex used as a per-run path prefix, so only the jobs of this run can
-/// use the cache server.
+/// 16 random bytes as hex: the cache server's per-run path prefix, the signing
+/// keys, runtime token IDs (`jti`) and the run tag of names runthrough gives
+/// engine resources.
 pub(crate) fn random_token() -> String {
     let mut bytes = [0u8; 16];
     let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -542,9 +580,12 @@ fn cache_handler(shared: Arc<Mutex<CacheStore>>, token: &str, req: Request) -> R
     let Some(after_token) = req.path.strip_prefix(&format!("/{token}/")) else {
         return Response::empty(404);
     };
-    let (mode, after_mode) = [CacheMode::Read, CacheMode::WriteOnly, CacheMode::Disabled]
+    // `write`'s empty segment matches every path, so it is what is left.
+    let (mode, after_mode) = CacheMode::ALL
         .into_iter()
-        .find_map(|m| Some((m, after_token.strip_prefix(&cache_mode_segment(m))?)))
+        .map(|m| (m, cache_mode_segment(m)))
+        .filter(|(_, segment)| !segment.is_empty())
+        .find_map(|(m, segment)| Some((m, after_token.strip_prefix(&segment)?)))
         .unwrap_or((CacheMode::Write, after_token));
     let Some(rest) = after_mode.strip_prefix("_apis/artifactcache/") else {
         return Response::empty(404);
@@ -575,14 +616,9 @@ fn cache_handler(shared: Arc<Mutex<CacheStore>>, token: &str, req: Request) -> R
                 .map(|k| k.split(',').map(String::from).collect())
                 .unwrap_or_default();
             let version = req.query.get("version").cloned().unwrap_or_default();
-            let found = store.lookup(&keys, &version).map(|e| (e.id, e.key.clone()));
-            match found {
+            match store.restore(&keys, &version) {
                 Some((id, key)) => {
-                    if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
-                        e.used = now();
-                    }
-                    store.save();
-                    let host = req.headers.get("host").cloned().unwrap_or_default();
+                    let host = host_header(&req);
                     Response::json(
                         200,
                         json!({
@@ -618,14 +654,7 @@ fn cache_handler(shared: Arc<Mutex<CacheStore>>, token: &str, req: Request) -> R
             // Other jobs' cache calls go on while this chunk is written.
             let blob = store.blob(id);
             drop(store);
-            // Content-Range: bytes start-end/*
-            let start: u64 = req
-                .headers
-                .get("content-range")
-                .and_then(|r| r.strip_prefix("bytes "))
-                .and_then(|r| r.split('-').next())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let start = content_range_start(&req);
             let written = std::fs::OpenOptions::new()
                 .write(true)
                 .open(blob)
@@ -691,14 +720,14 @@ struct CacheV2 {
     auth: RuntimeAuth,
     /// The origin of `--cache-server-external-url`: jobs reach the cache port
     /// there, so its signed blob URLs name it instead of `http://<Host>`.
-    external: Option<String>,
+    external_origin: Option<String>,
 }
 
 /// The cache server: v2 routes, a pointer to `--artifact-server-path` for
 /// artifact calls (`ACTIONS_RESULTS_URL` names this port when the artifact
 /// server is off), and the v1 API under the per-run `token` prefix.
 fn cache_server(v2: &CacheV2, token: &str, req: Request) -> Response {
-    let origin = match &v2.external {
+    let origin = match &v2.external_origin {
         Some(o) => o.clone(),
         None => format!("http://{}", host_header(&req)),
     };
@@ -713,6 +742,27 @@ fn cache_server(v2: &CacheV2, token: &str, req: Request) -> Response {
         );
     }
     cache_handler(v2.store.clone(), token, req)
+}
+
+/// Where a chunk upload's body starts, from `Content-Range: bytes start-end/…`;
+/// 0 without one.
+fn content_range_start(req: &Request) -> u64 {
+    req.headers
+        .get("content-range")
+        .and_then(|r| r.strip_prefix("bytes "))
+        .and_then(|r| r.split('-').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A field of a protobuf JSON request body by its proto name, which the toolkit
+/// sends, or the lowerCamelCase name protobuf JSON also allows; `Null` when
+/// neither is there.
+fn proto_field(body: &serde_json::Map<String, Value>, snake: &str, camel: &str) -> Value {
+    body.get(snake)
+        .or_else(|| body.get(camel))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// The request's `Host` header, or empty.
@@ -763,17 +813,13 @@ fn cache_v2_twirp(v2: &CacheV2, method: &str, req: &Request, origin: &str) -> Re
         .as_str()
         .and_then(CacheMode::parse)
         .unwrap_or(CacheMode::Write);
-    // The job a reservation belongs to: tokens this run signs name it in `scp`.
+    // The job leg a reservation belongs to: the whole claims of its token, which
+    // the `jti` this run signs into each leg's token makes unique (`scp` alone is
+    // not: with --reuse two jobs can share a name). Under the caller's own token
+    // every job has the same owner.
     let owner = claims.to_string();
-    // The toolkit sends proto field names; protobuf JSON also allows lowerCamelCase.
-    let field = |camel: &str, snake: &str| -> Value {
-        body.get(snake)
-            .or_else(|| body.get(camel))
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
     let text = |name: &str| body.get(name).and_then(Value::as_str).unwrap_or_default();
-    let key = text("key").to_lowercase();
+    let key = text("key");
     let version = text("version");
     // A refused save is `ok: false` with a reason, which the toolkit logs as a
     // warning without failing the step.
@@ -784,12 +830,7 @@ fn cache_v2_twirp(v2: &CacheV2, method: &str, req: &Request, origin: &str) -> Re
             if !mode.can_save() {
                 return save_denied();
             }
-            let Some(id) = v2
-                .store
-                .lock()
-                .unwrap()
-                .reserve(&key, version, Some(&owner))
-            else {
+            let Some(id) = v2.store.lock().unwrap().reserve(key, version, Some(&owner)) else {
                 // Non-retryable: logged as "another job may be creating this cache".
                 // go-actions-cache (BuildKit's `type=gha`) takes it for
                 // `os.ErrExist`, and saves under the next index key, only when
@@ -815,7 +856,7 @@ fn cache_v2_twirp(v2: &CacheV2, method: &str, req: &Request, origin: &str) -> Re
                 return save_denied();
             }
             // Left out when 0 (`emitDefaultValues: false`).
-            let size = match field("sizeBytes", "size_bytes") {
+            let size = match proto_field(&body, "size_bytes", "sizeBytes") {
                 Value::Null => Some(0),
                 v => json_u64(&v),
             };
@@ -825,17 +866,7 @@ fn cache_v2_twirp(v2: &CacheV2, method: &str, req: &Request, origin: &str) -> Re
             let mut store = v2.store.lock().unwrap();
             // Only the reservation this job made: another job's upload of the
             // same key is not what this job sent.
-            let Some(id) = store
-                .entries
-                .iter()
-                .find(|e| {
-                    !e.complete
-                        && e.key == key
-                        && e.version == version
-                        && store.owners.get(&e.id) == Some(&owner)
-                })
-                .map(|e| e.id)
-            else {
+            let Some(id) = store.pending_v2(key, version, &owner) else {
                 return refused("no pending upload for this key and version".into());
             };
             let staging = store.staging(id);
@@ -858,9 +889,9 @@ fn cache_v2_twirp(v2: &CacheV2, method: &str, req: &Request, origin: &str) -> Re
             if !mode.can_restore() {
                 return miss();
             }
-            let restore_keys = field("restoreKeys", "restore_keys");
+            let restore_keys = proto_field(&body, "restore_keys", "restoreKeys");
             // An empty key would prefix-match every entry.
-            let keys: Vec<String> = std::iter::once(key)
+            let keys: Vec<String> = std::iter::once(key.to_string())
                 .chain(
                     restore_keys
                         .as_array()
@@ -871,14 +902,9 @@ fn cache_v2_twirp(v2: &CacheV2, method: &str, req: &Request, origin: &str) -> Re
                 .filter(|k| !k.is_empty())
                 .collect();
             let mut store = v2.store.lock().unwrap();
-            let Some((id, matched)) = store.lookup(&keys, version).map(|e| (e.id, e.key.clone()))
-            else {
+            let Some((id, matched)) = store.restore(&keys, version) else {
                 return miss();
             };
-            if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
-                e.used = now();
-            }
-            store.save();
             Response::json(
                 200,
                 json!({
@@ -1034,6 +1060,8 @@ struct Artifact {
 struct ArtifactStore {
     dir: PathBuf,
     artifacts: Vec<Artifact>,
+    /// The ID the next `CreateArtifact` gets; IDs are never reused.
+    next_id: u64,
     /// Signs the v4 upload/download URLs with a per-run key.
     signer: UrlSigner,
     /// Which bearer tokens the Twirp and v3 calls must carry.
@@ -1070,7 +1098,8 @@ fn same(a: &str, b: &str) -> bool {
 
 /// The `ACTIONS_RUNTIME_TOKEN`s of this run: JWTs signed (HS256) with a
 /// per-run key, or the one taken from the caller's environment. The artifact
-/// API accepts only requests that carry one, as GitHub's does, so other local
+/// API and the cache v2 Twirp calls accept only requests that carry one, as
+/// GitHub's do, so other local
 /// users (or the LAN, where the servers listen beyond loopback) cannot read
 /// or replace a run's artifacts.
 #[derive(Clone)]
@@ -1101,12 +1130,7 @@ impl RuntimeAuth {
         format!("{signed}.{sig}")
     }
 
-    /// Whether `req` carries `Authorization: Bearer <a token this run issued>`.
-    fn accepts(&self, req: &Request) -> bool {
-        self.claims(req).is_some()
-    }
-
-    /// The claims of the token `req` carries: `None` when `accepts` refuses it,
+    /// The claims of the token `req` carries: `None` unless it is `Authorization: Bearer <a token this run issued>`,
     /// the decoded payload of a token this run signed, and `Null` for the
     /// caller's token, whose claims are neither readable nor trusted here.
     fn claims(&self, req: &Request) -> Option<Value> {
@@ -1376,14 +1400,7 @@ fn artifact_v3(dir: &Path, host: &str, req: &Request) -> Response {
             if gzip {
                 file.as_mut_os_string().push(GZIP_SUFFIX);
             }
-            // Content-Range: bytes start-end/total
-            let start: u64 = req
-                .headers
-                .get("content-range")
-                .and_then(|r| r.strip_prefix("bytes "))
-                .and_then(|r| r.split('-').next())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let start = content_range_start(req);
             let written = (|| -> std::io::Result<()> {
                 std::fs::create_dir_all(file.parent().unwrap_or(&d))?;
                 let mut f = std::fs::OpenOptions::new()
@@ -1460,10 +1477,11 @@ fn artifact_handler(
     // Block uploads and downloads go to the signed URLs `twirp` hands out,
     // without a token; every other call carries the job's.
     let signed = req.path.starts_with("/upload/") || req.path.starts_with("/download/");
-    if !signed && !store.auth.accepts(&req) {
-        return Response::json(
+    if !signed && store.auth.claims(&req).is_none() {
+        return twirp_error(
             401,
-            json!({"code": "unauthenticated", "msg": "missing or invalid ACTIONS_RUNTIME_TOKEN"}),
+            "unauthenticated",
+            "missing or invalid ACTIONS_RUNTIME_TOKEN",
         );
     }
     if req.path.starts_with("/_apis/pipelines/") || req.path.starts_with("/v3/") {
@@ -1480,20 +1498,19 @@ fn artifact_handler(
 
 /// The v4 artifact API's Twirp calls (`@actions/artifact` v2).
 fn twirp(store: &mut ArtifactStore, method: &str, req: &Request, host: &str) -> Response {
-    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-    // The toolkit sends proto field names (`workflow_run_backend_id`);
-    // protobuf JSON also allows the lowerCamelCase form.
-    let field = |camel: &str, snake: &str| -> Value {
-        body.get(snake)
-            .or_else(|| body.get(camel))
-            .cloned()
-            .unwrap_or(Value::Null)
+    let body = match serde_json::from_slice(&req.body) {
+        Ok(Value::Object(body)) => body,
+        _ => serde_json::Map::new(),
     };
-    let run = field("workflowRunBackendId", "workflow_run_backend_id")
+    let run = proto_field(&body, "workflow_run_backend_id", "workflowRunBackendId")
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let name = body["name"].as_str().unwrap_or_default().to_string();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let find = |s: &ArtifactStore| {
         s.artifacts
             .iter()
@@ -1501,12 +1518,12 @@ fn twirp(store: &mut ArtifactStore, method: &str, req: &Request, host: &str) -> 
     };
     match method {
         "CreateArtifact" => {
-            if name.is_empty() || name.contains(['/', '\\']) || name == ".." {
+            // The run ID and the name become a directory and a file under the
+            // artifact root: each one plain component, so `..`, an absolute
+            // path or a Windows drive (`C:`) cannot escape it.
+            if !plain_component(&name) {
                 return twirp_error(400, "invalid_argument", "invalid artifact name");
             }
-            // The run ID becomes a directory under the artifact root: one
-            // plain component, so `..`, an absolute path or a Windows drive
-            // (`C:`) cannot escape it.
             if !plain_component(&run) {
                 return twirp_error(400, "invalid_argument", "invalid workflow run backend ID");
             }
@@ -1519,7 +1536,10 @@ fn twirp(store: &mut ArtifactStore, method: &str, req: &Request, host: &str) -> 
                     ),
                 );
             }
-            let id = store.artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+            // Never an ID used before, even a deleted one: a URL signed for
+            // that one must not reach this artifact.
+            let id = store.next_id;
+            store.next_id += 1;
             store
                 .artifacts
                 .retain(|a| !(a.run == run && a.name == name));
@@ -1538,7 +1558,7 @@ fn twirp(store: &mut ArtifactStore, method: &str, req: &Request, host: &str) -> 
             )
         }
         "FinalizeArtifact" => {
-            let size = json_u64(&body["size"]).unwrap_or(0);
+            let size = body.get("size").and_then(json_u64).unwrap_or(0);
             match store
                 .artifacts
                 .iter_mut()
@@ -1555,9 +1575,9 @@ fn twirp(store: &mut ArtifactStore, method: &str, req: &Request, host: &str) -> 
             }
         }
         "ListArtifacts" => {
-            let name_filter = field("nameFilter", "name_filter");
+            let name_filter = proto_field(&body, "name_filter", "nameFilter");
             let name_filter = name_filter.as_str();
-            let id_filter = json_u64(&field("idFilter", "id_filter"));
+            let id_filter = json_u64(&proto_field(&body, "id_filter", "idFilter"));
             let list: Vec<Value> = store
                 .artifacts
                 .iter()
@@ -1627,18 +1647,11 @@ fn blob(
                         None
                     }
                     Some("blocklist") => {
-                        let xml = String::from_utf8_lossy(&req.body);
+                        let ids = block_list(&req.body).context("not a block list")?;
                         std::fs::create_dir_all(file.parent().unwrap_or(&dir))?;
                         let mut out = std::fs::File::create(&file)?;
                         let mut size = 0u64;
-                        for chunk in xml.split('>').skip(1) {
-                            let Some((block, _)) = chunk.split_once('<') else {
-                                continue;
-                            };
-                            let block = block.trim();
-                            if block.is_empty() {
-                                continue;
-                            }
+                        for block in ids {
                             let mut data = std::fs::File::open(blocks.join(hex::encode(block)))?;
                             size += std::io::copy(&mut data, &mut out)?;
                         }
@@ -1707,7 +1720,9 @@ pub struct Servers {
     cache_port: Option<u16>,
     /// Per-run path prefix of the cache API.
     cache_token: String,
-    cache_external: Option<String>,
+    /// `--cache-server-external-url` without its trailing `/`: the full URL
+    /// (path included) `ACTIONS_CACHE_URL` starts with; its origin serves v2.
+    cache_external_url: Option<String>,
     artifact_port: Option<u16>,
     run_id: String,
     auth: RuntimeAuth,
@@ -1766,7 +1781,7 @@ impl Servers {
         };
         let mut servers = Servers {
             cache_port: None,
-            cache_external: None,
+            cache_external_url: None,
             artifact_port: None,
             run_id: format!("{}-{}", std::process::id(), now()),
             cache_token: random_token(),
@@ -1789,7 +1804,7 @@ impl Servers {
                     store: Arc::new(Mutex::new(store)),
                     signer: UrlSigner::new(),
                     auth: servers.auth.clone(),
-                    external: cli.cache_server_external_url.as_deref().map(url_origin),
+                    external_origin: cli.cache_server_external_url.as_deref().map(url_origin),
                 };
                 let token = servers.cache_token.clone();
                 let handler = v2.clone();
@@ -1804,7 +1819,7 @@ impl Servers {
                 Ok((p, v2)) => {
                     servers.cache_port = Some(p);
                     cache_v2 = Some(v2);
-                    servers.cache_external = cli
+                    servers.cache_external_url = cli
                         .cache_server_external_url
                         .as_deref()
                         .map(|u| u.trim_end_matches('/').to_string());
@@ -1819,6 +1834,7 @@ impl Servers {
             let store = Arc::new(Mutex::new(ArtifactStore {
                 dir: path.canonicalize()?,
                 artifacts: vec![],
+                next_id: 1,
                 signer: UrlSigner::new(),
                 auth: servers.auth.clone(),
             }));
@@ -1865,7 +1881,7 @@ impl Servers {
         let from_env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         if let Some(p) = self.cache_port {
             let path = format!("{}/{}", self.cache_token, cache_mode_segment(cache_mode));
-            let url = match &self.cache_external {
+            let url = match &self.cache_external_url {
                 Some(u) => format!("{u}/{path}"),
                 None => format!("http://{host}:{p}/{path}"),
             };
@@ -1883,7 +1899,7 @@ impl Servers {
             // v2 is served at the root of this origin (the toolkit drops any
             // path); with the artifact server on, its port forwards v2 calls.
             if self.artifact_port.is_none() {
-                let origin = match &self.cache_external {
+                let origin = match &self.cache_external_url {
                     Some(u) => url_origin(u),
                     None => format!("http://{host}:{p}"),
                 };
@@ -2039,6 +2055,7 @@ mod tests {
         let store = Arc::new(Mutex::new(ArtifactStore {
             dir: dir.path().to_path_buf(),
             artifacts: vec![],
+            next_id: 1,
             signer: UrlSigner { key: b"k".to_vec() },
             auth,
         }));
@@ -2078,7 +2095,17 @@ mod tests {
                 json!({"workflow_run_backend_id": run, "name": "out"}),
             );
             assert_eq!(r["code"], "invalid_argument", "{run}");
+            let r = twirp(
+                "CreateArtifact",
+                json!({"workflow_run_backend_id": "r", "name": run}),
+            );
+            assert_eq!(r["code"], "invalid_argument", "name {run}");
         }
+        let r = twirp(
+            "CreateArtifact",
+            json!({"workflow_run_backend_id": "r", "name": "."}),
+        );
+        assert_eq!(r["code"], "invalid_argument");
         assert!(store.lock().unwrap().artifacts.is_empty());
         let ids = json!({"workflow_run_backend_id": "r", "name": "out"});
         let url = twirp("CreateArtifact", ids.clone())["signedUploadUrl"]
@@ -2090,6 +2117,18 @@ mod tests {
             let q = format!("{query}&comp=block&blockid={block}");
             assert_eq!(call("PUT", "/upload/1", &q, data).status, 201);
         }
+        // A body that is not a block list is refused, not joined in part.
+        let broken = b"<BlockList><Latest>b2</Latest><Other>b1</Other></BlockList>";
+        assert_eq!(
+            call(
+                "PUT",
+                "/upload/1",
+                &format!("{query}&comp=blocklist"),
+                broken
+            )
+            .status,
+            400
+        );
         let list = b"<BlockList><Latest>b2</Latest><Latest>b1</Latest></BlockList>";
         assert_eq!(
             call("PUT", "/upload/1", &format!("{query}&comp=blocklist"), list).status,
@@ -2105,6 +2144,21 @@ mod tests {
         let mut wire = Vec::new();
         write_response(&mut wire, &resp).unwrap();
         assert!(wire.ends_with(b"\r\n\r\nworldhello "));
+        // A deleted artifact's ID is not given again, so its signed URLs
+        // never reach a new artifact.
+        let other = json!({"workflow_run_backend_id": "r", "name": "other"});
+        assert_eq!(twirp("CreateArtifact", other.clone())["ok"], true);
+        twirp("FinalizeArtifact", other.clone());
+        assert_eq!(twirp("DeleteArtifact", other.clone())["artifactId"], "2");
+        twirp("CreateArtifact", other);
+        let ids: Vec<u64> = store
+            .lock()
+            .unwrap()
+            .artifacts
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, [1, 3]);
     }
 
     /// Without a token this run issued, the artifact API refuses every call
@@ -2117,6 +2171,7 @@ mod tests {
         let store = Arc::new(Mutex::new(ArtifactStore {
             dir: dir.path().to_path_buf(),
             artifacts: vec![],
+            next_id: 1,
             signer: UrlSigner { key: b"k".to_vec() },
             auth,
         }));
@@ -2190,14 +2245,14 @@ mod tests {
             headers: HashMap::from([("authorization".to_string(), h.to_string())]),
             body: vec![],
         };
-        assert!(auth.accepts(&req("Bearer ghs_real")));
-        assert!(!auth.accepts(&req("Bearer ghs_other")));
+        assert!(auth.claims(&req("Bearer ghs_real")).is_some());
+        assert!(auth.claims(&req("Bearer ghs_other")).is_none());
         let signed = RuntimeAuth {
             key: auth.key.clone(),
             from_env: None,
         }
         .issue(&json!({}));
-        assert!(!auth.accepts(&req(&format!("Bearer {signed}"))));
+        assert!(auth.claims(&req(&format!("Bearer {signed}"))).is_none());
     }
 
     #[test]
@@ -2314,7 +2369,7 @@ mod tests {
         let servers = Servers {
             cache_port: Some(1),
             cache_token: "tok".into(),
-            cache_external: None,
+            cache_external_url: None,
             artifact_port: None,
             run_id: "7".into(),
             auth: RuntimeAuth::new(None),
@@ -2356,7 +2411,7 @@ mod tests {
             store: Arc::new(Mutex::new(CacheStore::open(dir).unwrap())),
             signer: UrlSigner::new(),
             auth,
-            external: None,
+            external_origin: None,
         }
     }
 
@@ -3026,7 +3081,7 @@ mod tests {
         let servers = Servers {
             cache_port: Some(1),
             cache_token: "tok".into(),
-            cache_external: None,
+            cache_external_url: None,
             artifact_port: None,
             run_id: "7".into(),
             auth: v2.auth.clone(),
@@ -3295,7 +3350,7 @@ mod tests {
         let auth = RuntimeAuth::new(None);
         let token = auth.issue(&json!({}));
         let v2 = CacheV2 {
-            external: Some(url_origin("https://proxy.example/prefix/")),
+            external_origin: Some(url_origin("https://proxy.example/prefix/")),
             ..v2_service(dir.path(), auth.clone())
         };
         let h = |req| cache_server(&v2, "tok", req);
@@ -3321,6 +3376,7 @@ mod tests {
         let store = Arc::new(Mutex::new(ArtifactStore {
             dir: artifact_dir.path().to_path_buf(),
             artifacts: vec![],
+            next_id: 1,
             signer: UrlSigner::new(),
             auth,
         }));
@@ -3487,7 +3543,7 @@ mod tests {
         let servers = Servers {
             cache_port: Some(1),
             cache_token: "tok".into(),
-            cache_external: None,
+            cache_external_url: None,
             artifact_port: None,
             run_id: "7".into(),
             auth: v2.auth.clone(),
@@ -3656,7 +3712,7 @@ mod tests {
         let servers = |cache: bool, artifact: bool, external: Option<&str>, caller: bool| Servers {
             cache_port: cache.then_some(10),
             cache_token: "tok".into(),
-            cache_external: external.map(String::from),
+            cache_external_url: external.map(String::from),
             artifact_port: artifact.then_some(20),
             run_id: "7".into(),
             auth: RuntimeAuth::new(caller.then(|| "ghs_real".to_string())),
@@ -3758,6 +3814,7 @@ mod tests {
         let store = Arc::new(Mutex::new(ArtifactStore {
             dir: artifact_dir.path().to_path_buf(),
             artifacts: vec![],
+            next_id: 1,
             signer: UrlSigner::new(),
             auth,
         }));

@@ -1,7 +1,14 @@
 # Spec: cache service v2 API
 
-Status: design, not built. Implementers build from this file, one unit per worktree (see
-[Units](#units)); the reviewer checks each diff against it.
+Status: built, in `src/servers.rs`. Sections 1–4 and [Units](#units) are the design it was
+built from and are kept as written; where the built server differs from them, the code and
+the `servers.rs` paragraph of `CLAUDE.md` are current. Known differences: responses use the
+proto (snake_case) field names (`signed_upload_url`, `entry_id`, `matched_key`) listed in §1.3,
+since the toolkit masks the signed URLs only under them; `reserve` takes the reserving token's claims as owner, and only that owner can
+finalize; uploads are staged and only `FinalizeCacheEntryUpload` publishes the blob;
+downloads serve byte ranges and `HEAD` (section 5); and the artifact and cache handlers share
+the Put Block List parser (`block_list`) rather than one `write_block_blob`, since the cache
+side stages into a temporary file and keeps its blocks for a repeated list.
 
 Goal: `actions/cache@v4` (and anything else bundling `@actions/cache` ≥ 4) saves and restores
 through the local cache server when it picks the cache service v2 API, with the same store,
