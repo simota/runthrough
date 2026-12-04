@@ -3504,8 +3504,10 @@ impl<'a> JobRun<'a> {
                                 .as_ref()
                                 .is_some_and(|r| yaml_bool(r, ctx).unwrap_or(false))
                         {
-                            self.log
-                                .line(&format!("  ⚠️  missing required input '{name}'"));
+                            self.log.line(&markers::annotation(
+                                "warning",
+                                &format!("missing required input '{name}'"),
+                            ));
                         }
                         String::new()
                     }
@@ -3524,7 +3526,10 @@ impl<'a> JobRun<'a> {
             }
             if !inputs.keys().any(|n| n.eq_ignore_ascii_case(k)) {
                 if !pre_phase {
-                    self.log.line(&format!("  ⚠️  unexpected input '{k}'"));
+                    self.log.line(&markers::annotation(
+                        "warning",
+                        &format!("unexpected input '{k}'"),
+                    ));
                 }
                 inputs.insert(k.clone(), Value::String(v.clone()));
             }
