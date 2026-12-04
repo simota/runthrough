@@ -8,8 +8,8 @@ use std::process::Command;
 pub struct RepoInfo {
     pub root: PathBuf,
     pub sha: String,
+    /// `refs/heads/<branch>`, or `refs/tags/<tag>` on a detached tag.
     pub git_ref: String,
-    pub ref_name: String,
     pub repository: String,
     pub owner: String,
     pub actor: String,
@@ -47,6 +47,11 @@ pub fn repo_slug(url: &str) -> Option<String> {
 }
 
 impl RepoInfo {
+    /// The branch or tag name of `git_ref` (`github.ref_name`).
+    pub fn ref_name(&self) -> String {
+        ref_type_and_name(&self.git_ref).1
+    }
+
     pub fn detect(root: &Path, remote: &str) -> RepoInfo {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let sha = git(&root, &["rev-parse", "HEAD"]).unwrap_or_else(|| "0".repeat(40));
@@ -56,16 +61,6 @@ impl RepoInfo {
                     .map(|t| format!("refs/tags/{t}"))
             })
             .unwrap_or_else(|| "refs/heads/main".into());
-        let ref_name = git_ref
-            .rsplit_once('/')
-            .map(|(_, n)| n)
-            .unwrap_or(&git_ref)
-            .to_string();
-        let ref_name = git_ref
-            .strip_prefix("refs/heads/")
-            .or_else(|| git_ref.strip_prefix("refs/tags/"))
-            .map(String::from)
-            .unwrap_or(ref_name);
         let dir_name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -89,7 +84,6 @@ impl RepoInfo {
             root,
             sha,
             git_ref,
-            ref_name,
             repository,
             owner,
             actor,
@@ -183,7 +177,7 @@ impl RepoInfo {
     pub fn pull_request_event(&self, remote: &str, default_branch: &str) -> Value {
         let mut event = json!({
             "pull_request": {
-                "head": {"ref": self.ref_name, "sha": self.sha},
+                "head": {"ref": self.ref_name(), "sha": self.sha},
                 "base": {"ref": default_branch},
             },
         });
@@ -274,8 +268,8 @@ impl RepoInfo {
             "event": event,
             "sha": self.sha,
             "ref": self.git_ref,
-            "ref_name": self.ref_name,
-            "ref_type": if self.git_ref.starts_with("refs/tags/") { "tag" } else { "branch" },
+            "ref_name": self.ref_name(),
+            "ref_type": ref_type_and_name(&self.git_ref).0,
             "repository": self.repository,
             "repository_owner": self.owner,
             "actor": self.actor,
@@ -388,7 +382,6 @@ mod event_tests {
             root: PathBuf::from("."),
             sha: String::new(),
             git_ref: String::new(),
-            ref_name: String::new(),
             repository: "o/r".into(),
             owner: "o".into(),
             actor: String::new(),

@@ -17,7 +17,6 @@
 //! token through environment variables.
 
 use crate::actions::base64;
-use crate::backend::Engine;
 use crate::workflow::CacheMode;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -1766,15 +1765,10 @@ fn url_origin(url: &str) -> String {
 }
 
 impl Servers {
-    pub fn start(
-        cli: &crate::Cli,
-        base: &Path,
-        engine: Engine,
-        force_host: bool,
-    ) -> Result<Servers> {
+    pub fn start(cli: &crate::Cli, base: &Path) -> Result<Servers> {
         // Apple containers reach the host through the vmnet gateway, so the
         // servers must listen beyond loopback there.
-        let default_addr = if engine.reaches_host_through_gateway() && !force_host {
+        let default_addr = if cli.engine.reaches_host_through_gateway() && !cli.host {
             "0.0.0.0"
         } else {
             "127.0.0.1"
