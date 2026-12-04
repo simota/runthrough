@@ -45,7 +45,7 @@ pub struct Cli {
     /// List workflows and jobs, then exit
     #[arg(short, long)]
     list: bool,
-    /// Draw the job graph of each workflow, then exit
+    /// Draw the job graph of each workflow the event triggers, then exit
     #[arg(short, long)]
     graph: bool,
     /// Validate the workflows, then exit
@@ -75,7 +75,8 @@ pub struct Cli {
     /// JSON file used as the event payload (`github.event`)
     #[arg(short, long)]
     eventpath: Option<PathBuf>,
-    /// Name of the default branch (`github.event.repository.default_branch`)
+    /// Name of the default branch: `github.event.repository.default_branch` (unless the
+    /// `-e` payload sets it) and the base of a built pull_request or merge_group payload
     #[arg(long)]
     defaultbranch: Option<String>,
     /// User that triggered the event (`github.actor`)
@@ -215,7 +216,7 @@ pub struct Cli {
     /// URL jobs use to reach the cache server, when it is behind a proxy (no trailing slash)
     #[arg(long)]
     cache_server_external_url: Option<String>,
-    /// GitHub Enterprise Server host name (default: github.com)
+    /// GitHub Enterprise Server host name
     #[arg(long, default_value = "github.com")]
     github_instance: String,
     /// With --github-instance, fetch this action from github.com instead (repeatable)
@@ -348,10 +349,20 @@ fn actrc_args() -> Vec<String> {
     args
 }
 
-/// Read a dotenv-style file; a missing file yields an empty map.
+/// Read a dotenv-style file. A missing file, or a directory (a virtualenv
+/// named `.env`), yields an empty map; a file that cannot be read is an error.
 fn read_kv_file(path: &Path) -> Result<IndexMap<String, String>> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Ok(IndexMap::new());
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            return Ok(IndexMap::new())
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let mut out = IndexMap::new();
     for line in text.lines() {
@@ -505,12 +516,7 @@ fn load_workflows(
         }
     }
     for (f, name) in files {
-        match workflow::Workflow::load_as(&f, &name).and_then(|wf| {
-            if cli.strict {
-                workflow::strict_check(&f)?;
-            }
-            Ok(wf)
-        }) {
+        match workflow::Workflow::load_as(&f, &name, cli.strict) {
             Ok(wf) => workflows.push(wf),
             Err(e) => errors.push(format!("{e:#}")),
         }
@@ -566,18 +572,15 @@ fn trigger_cues(workflows: &[workflow::Workflow], event: &str) -> Vec<String> {
 
 /// Where to read workflows from: `-W` alone, or by default `.github/workflows`
 /// plus `.runthrough/workflows` (laid out the same way, for workflows meant
-/// only for local runs). A missing default directory is skipped unless both are.
+/// only for local runs). `load_workflows` skips a default directory missing
+/// from the tree it reads (HEAD's with `--committed`).
 fn workflow_paths(cli: &Cli, root: &Path) -> Vec<PathBuf> {
     if let Some(w) = &cli.workflows {
         return vec![root.join(w)];
     }
-    let defaults = [".github/workflows", ".runthrough/workflows"].map(|d| root.join(d));
-    let found: Vec<_> = defaults.iter().filter(|p| p.is_dir()).cloned().collect();
-    if found.is_empty() {
-        vec![defaults[0].clone()]
-    } else {
-        found
-    }
+    [".github/workflows", ".runthrough/workflows"]
+        .map(|d| root.join(d))
+        .to_vec()
 }
 
 /// How a run ended: whether every job succeeded or was skipped, each job's
@@ -760,7 +763,7 @@ fn run(cli: &Cli) -> Result<Outcome> {
             .map(|n| n.get())
             .unwrap_or(4)
     });
-    let servers = servers::Servers::start(cli, &base, cli.engine, cli.host)?;
+    let servers = servers::Servers::start(cli, &base)?;
     let history = (!cli.no_history && !cli.insecure_secrets)
         .then(|| start_history(cli, &base, &repo, &event_name, &selected, &servers, &given))
         .flatten();
@@ -941,8 +944,9 @@ fn select_workflows<'w>(
         .collect()
 }
 
-/// What the run is given: each from its file (`.secrets`, `.vars`, `.env`,
-/// `.input`), overridden by the flags.
+/// What the run is given: secrets, vars, env and inputs from their files
+/// (`.secrets`, `.vars`, `.env`, `.input`) overridden by the flags, and the
+/// `-P` platforms.
 struct Given {
     secrets: IndexMap<String, String>,
     vars: IndexMap<String, String>,
@@ -1085,7 +1089,7 @@ fn start_history(
     meta.insert("argv".into(), serde_json::json!(argv));
     meta.insert("root".into(), serde_json::json!(repo.root));
     meta.insert("repository".into(), serde_json::json!(repo.repository));
-    meta.insert("ref_name".into(), serde_json::json!(repo.ref_name));
+    meta.insert("ref_name".into(), serde_json::json!(repo.ref_name()));
     meta.insert("sha".into(), serde_json::json!(repo.sha));
     meta.insert("event".into(), serde_json::json!(event_name));
     meta.insert(
@@ -1132,6 +1136,19 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn kv_files_missing_or_a_directory_are_empty_and_unreadable_ones_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_kv_file(&dir.path().join("none")).unwrap().is_empty());
+        assert!(read_kv_file(dir.path()).unwrap().is_empty());
+        let bad = dir.path().join("bad");
+        std::fs::write(&bad, b"\xff=1\n").unwrap();
+        assert!(read_kv_file(&bad).is_err());
+        let good = dir.path().join("good");
+        std::fs::write(&good, "A=1\n").unwrap();
+        assert_eq!(read_kv_file(&good).unwrap()["A"], "1");
+    }
+
+    #[test]
     fn trigger_cues_name_declared_events() {
         let dir = tempfile::tempdir().unwrap();
         let load = |name: &str, on: &str| {
@@ -1141,7 +1158,7 @@ mod tests {
                 format!("on: {on}\njobs:\n  a:\n    runs-on: x\n    steps: [{{run: a}}]\n"),
             )
             .unwrap();
-            workflow::Workflow::load_as(&path, &path).unwrap()
+            workflow::Workflow::load_as(&path, &path, false).unwrap()
         };
         let workflows = [
             load("a.yml", "[pull_request, push]"),

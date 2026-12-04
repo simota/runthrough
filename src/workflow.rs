@@ -181,12 +181,15 @@ impl Step {
 impl Workflow {
     /// Load the workflow in `source` as the file at `path` (`--committed`
     /// reads a repository's workflows from a copy of its HEAD commit).
-    pub fn load_as(source: &Path, path: &Path) -> Result<Workflow> {
+    pub fn load_as(source: &Path, path: &Path, strict: bool) -> Result<Workflow> {
         let text = std::fs::read_to_string(source)
             .with_context(|| format!("reading {}", path.display()))?;
         let doc: Yaml =
             serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        let errors = schema_errors(&doc);
+        let mut errors = schema_errors(&doc);
+        if strict {
+            errors.extend(unknown_keys(&doc));
+        }
         if !errors.is_empty() {
             bail!("{}:\n  {}", path.display(), errors.join("\n  "));
         }
@@ -610,10 +613,8 @@ pub fn schema_errors(doc: &Yaml) -> Vec<String> {
     errors
 }
 
-/// Reject keys outside the workflow syntax (`--strict`).
-pub fn strict_check(path: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    let doc: Yaml = serde_yaml::from_str(&text)?;
+/// Keys outside the workflow syntax, which `--strict` rejects.
+fn unknown_keys(doc: &Yaml) -> Vec<String> {
     let mut errors = Vec::new();
     let unknown = |m: &Yaml, allowed: &[(&str, Kind)], at: &str, errors: &mut Vec<String>| {
         if let Yaml::Mapping(m) = m {
@@ -625,7 +626,7 @@ pub fn strict_check(path: &Path) -> Result<()> {
             }
         }
     };
-    unknown(&doc, WORKFLOW_TYPES, "workflow", &mut errors);
+    unknown(doc, WORKFLOW_TYPES, "workflow", &mut errors);
     if let Some(Yaml::Mapping(jobs)) = doc.get("jobs") {
         for (id, job) in jobs {
             let at = format!("jobs.{}", yaml_scalar_to_string(id));
@@ -637,11 +638,7 @@ pub fn strict_check(path: &Path) -> Result<()> {
             }
         }
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("{}:\n  {}", path.display(), errors.join("\n  "))
-    }
+    errors
 }
 
 pub fn yaml_scalar_to_string(v: &Yaml) -> String {
@@ -745,7 +742,8 @@ mod tests {
             "on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - parallel: [{run: a, shel: bash}]\n",
         )
         .unwrap();
-        let err = strict_check(&path).unwrap_err().to_string();
+        assert!(Workflow::load_as(&path, &path, false).is_ok());
+        let err = format!("{:#}", Workflow::load_as(&path, &path, true).unwrap_err());
         assert!(
             err.contains("jobs.a.steps[0].parallel[0]") && err.contains("shel"),
             "{err}"

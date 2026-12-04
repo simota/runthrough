@@ -94,7 +94,7 @@ Sources: nektosact.com [usage guide](https://nektosact.com/usage/index.html),
 - [x] `.actrc` — default arguments (one per line; `--flag value` splits in two) from `$XDG_CONFIG_HOME/act/actrc`, `~/.actrc`, then `./.actrc`, before the command line
 - [x] `--var NAME` / `--env NAME` without a value take it from the environment
 - [x] `-s NAME` with `NAME` unset prompts on the terminal with echo off (`stty -echo`); without a terminal it fails with a clear error
-- [x] An `"inputs"` object in the `-e` event payload sets inputs (precedence: defaults < payload < `--input`)
+- [x] An `"inputs"` object in the `-e` event payload sets inputs (precedence: defaults < payload < `--input-file` (`.input`) < `--input`)
 - [x] For `workflow_dispatch`, `github.event.inputs` holds the resolved inputs
 
 ### Expressions and context
@@ -134,7 +134,7 @@ digests) is believed to match GitHub's runner rather than act; not verified agai
 - [x] `ref_type` empty for `refs/pull/…` refs, `ref_name` from the derived ref
 - [x] `GITHUB_ACTION_REF` for `uses:` steps; `github.action_ref` / `github.action_repository` inside remote composite actions
 - [x] `ImageOS` from the job container's `/etc/os-release` when it is Ubuntu (so `catthehacker/ubuntu:act-latest` follows GitHub's `ubuntu-latest` as it moves to Ubuntu 26), else from the label (`ubuntu-22.04` → `ubuntu22`; `ubuntu-latest` → `ubuntu24`, where act says `ubuntu20`), `RUNNER_PERFLOG=/dev/null`, `RUNNER_TRACKING_ID`, `GITHUB_RETENTION_DAYS`, and `LANG=C.UTF-8` in job containers
-- [x] `GITHUB_SERVER_URL` / `GITHUB_API_URL` / `GITHUB_GRAPHQL_URL` and `ACTIONS_RUNTIME_URL` / `ACTIONS_RUNTIME_TOKEN` from the caller's environment override the generated values; an explicit `--github-instance` wins over the URL variables, which are always set inside a GitHub Actions job
+- [x] `GITHUB_SERVER_URL` / `GITHUB_API_URL` / `GITHUB_GRAPHQL_URL` and `ACTIONS_RUNTIME_URL` / `ACTIONS_RUNTIME_TOKEN` from the caller's environment override the generated values; a `--github-instance` other than `github.com` wins over the URL variables, which are always set inside a GitHub Actions job
 - [x] A tool cache that survives runs: job containers get `~/.cache/runthrough/toolcache/linux` at `/opt/hostedtoolcache` (a `runthrough-toolcache` volume with a remote engine); host jobs a per-OS directory beside it
 
 ### Workflow commands

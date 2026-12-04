@@ -443,15 +443,7 @@ fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 
 fn get_prop(v: &Value, name: &str) -> Value {
     match v {
-        Value::Object(m) => m
-            .get(name)
-            .or_else(|| {
-                m.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v)
-            })
-            .cloned()
-            .unwrap_or(Value::Null),
+        Value::Object(m) => prop_ref(m, name).cloned().unwrap_or(Value::Null),
         // property access through a filtered array maps over elements
         Value::Array(items) => Value::Array(
             items
@@ -511,9 +503,7 @@ fn eval(node: &Node, ctx: &Ctx) -> Result<Value> {
     }
     Ok(match node {
         Node::Lit(v) => v.clone(),
-        Node::Ident(name) => prop_ref(&ctx.contexts, name)
-            .cloned()
-            .unwrap_or(Value::Null),
+        Node::Ident(_) => unreachable!("`lookup` resolves every identifier"),
         Node::Prop(base, name) => {
             let b = eval(base, ctx)?;
             match &b {
@@ -820,13 +810,20 @@ pub fn interpolate(s: &str, ctx: &Ctx) -> Result<String> {
 
 /// Like `interpolate`, but a string that is exactly one expression keeps its typed value.
 pub fn interpolate_value(s: &str, ctx: &Ctx) -> Result<Value> {
-    let segs = segments(s)?;
-    if let [(false, a), (true, e), (false, b)] = segs.as_slice() {
-        if a.trim().is_empty() && b.trim().is_empty() {
-            return evaluate(e, ctx);
-        }
+    if let Some(e) = lone_expr(s)? {
+        return evaluate(&e, ctx);
     }
     Ok(Value::String(interpolate(s, ctx)?))
+}
+
+/// The expression of a string that is exactly one `${{ }}` (blank around it).
+fn lone_expr(s: &str) -> Result<Option<String>> {
+    Ok(match segments(s)?.as_slice() {
+        [(false, a), (true, e), (false, b)] if a.trim().is_empty() && b.trim().is_empty() => {
+            Some(e.clone())
+        }
+        _ => None,
+    })
 }
 
 /// Recursively interpolate every string inside a JSON value.
@@ -854,12 +851,10 @@ fn interpolate_tree(v: &Value, ctx: &Ctx, splice: bool) -> Result<Value> {
         Value::Array(a) => {
             let mut out = Vec::with_capacity(a.len());
             for x in a {
-                let lone_expr = matches!(x, Value::String(s) if segments(s).is_ok_and(|g| {
-                    g.iter().filter(|(e, _)| *e).count() == 1
-                        && g.iter().all(|(e, t)| *e || t.trim().is_empty())
-                }));
+                let is_one_expr =
+                    matches!(x, Value::String(s) if lone_expr(s).is_ok_and(|e| e.is_some()));
                 match interpolate_tree(x, ctx, splice)? {
-                    Value::Array(inner) if splice && lone_expr => out.extend(inner),
+                    Value::Array(inner) if splice && is_one_expr => out.extend(inner),
                     y => out.push(y),
                 }
             }

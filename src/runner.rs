@@ -748,7 +748,8 @@ fn base_ctx(wf: &Workflow, cfg: &Config, needs: &Value, typed_inputs: &Map<Strin
         .into_iter()
         .map(|(k, v)| (k, yaml_to_json(&v)))
         .collect();
-    // Precedence: workflow defaults < the event payload's `inputs` < --input.
+    // Precedence: workflow defaults < the event payload's `inputs` < the
+    // `--input-file` (`.input`) < --input; `cfg.inputs` holds the last two merged.
     if let Some(Value::Object(ev)) = cfg.event.get("inputs") {
         inputs.extend(ev.clone());
     }
@@ -1462,7 +1463,7 @@ fn run_reusable(
         chain.push(canonical(&wf.path));
         check_call_chain(&chain, &canonical(&path))?;
         log.line(&format!("📞 calling {uses}"));
-        let called = Workflow::load_as(&committed_source(cfg, &path), &path)?;
+        let called = Workflow::load_as(&committed_source(cfg, &path), &path, false)?;
         check_call_args(&called, job, &uses)?;
 
         let mut inputs = Map::new();

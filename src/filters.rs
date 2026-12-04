@@ -298,7 +298,6 @@ mod tests {
             root: PathBuf::from("."),
             sha: "0".repeat(40),
             git_ref: "refs/heads/feature/x".into(),
-            ref_name: "feature/x".into(),
             repository: "o/r".into(),
             owner: "o".into(),
             actor: "a".into(),
