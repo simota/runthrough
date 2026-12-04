@@ -9,8 +9,8 @@ Everything persistent lives under `$XDG_CACHE_HOME/runthrough` (default `~/.cach
 | Path | Contents | Safe to delete |
 |---|---|---|
 | `actions/` | Cloned remote actions (`--action-cache-dir` overrides) | Yes; refetched on the next online run, so not before an `--offline` run |
-| `cache/` | `actions/cache` entries and `index.json` (`--cache-server-path` overrides) | Yes; caches start cold. Entries unused for 7 days, created over 30 days ago, or superseded by a newer save of the same key are removed automatically |
-| `toolcache/` | `setup-*` downloads: `linux/` for job containers, `<os>-<arch>/` for host jobs | Yes; tools are downloaded again |
+| `cache/` | `actions/cache` entries and `index.json` (`--cache-server-path` overrides) | Yes; caches start cold. Entries unused for 7 days, created over 30 days ago, superseded by a newer save of the same key and version, or reserved but not uploaded to for 5 minutes are removed automatically |
+| `toolcache/` | `setup-*` downloads: `linux-<distro><major>/` (e.g. `linux-ubuntu22/`; `linux/` when the image's OS is unknown) for job containers, `<os>-<arch>/` for host jobs | Yes; tools are downloaded again |
 | `runs/` | Run history for `--dashboard`: `meta.json`, masked `log.jsonl`, `result.json` per run; the newest 100 are kept | Yes; the dashboard starts empty |
 | `reuse/` | Per-job directories kept by `--reuse` | Yes, together with the `--reuse` containers |
 
@@ -23,10 +23,10 @@ Containers, service containers and networks are removed at the end of each job. 
 ```sh
 docker ps -a --filter name=runthrough- --format '{{.Names}}' | xargs -r docker rm -f
 docker network ls --filter name=runthrough- -q | xargs -r docker network rm
-docker volume ls --filter name=runthrough- -q | grep -vx runthrough-toolcache | xargs -r docker volume rm   # RUNNER_TEMP and remote-engine volumes
+docker volume ls --filter name=runthrough- -q | grep -v '^runthrough-toolcache' | xargs -r docker volume rm   # RUNNER_TEMP, workspace and remote-engine volumes
 ```
 
-With `--engine container`, use `container list --all` and `container delete --force <name>`. Containers kept by `--reuse` are also named `runthrough-…`; the commands above remove them. The volume command keeps `runthrough-toolcache`, the tool cache shared by remote-engine jobs; remove it with `docker volume rm runthrough-toolcache` to download tools again.
+With `--engine container`, use `container list --all` and `container delete --force <name>`. Containers kept by `--reuse` are also named `runthrough-…`; the commands above remove them. The volume command keeps the `runthrough-toolcache-…` volumes, the tool caches shared by remote-engine jobs (one per image OS); remove them with `docker volume rm` to download tools again.
 
 ## Troubleshooting
 

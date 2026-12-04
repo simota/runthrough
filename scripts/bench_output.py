@@ -7,8 +7,8 @@ Each scenario runs a `--host` job whose step prints LINES lines (awk, ~90
 bytes each) in a throwaway git repository, with runthrough's stdout read
 through a pipe as a terminal or `| tee` would. Binaries are run interleaved
 (A B A B ...) after one warm-up each, so drift in the machine affects them
-alike; every run gets a fresh XDG_CACHE_HOME per scenario (history on, as by
-default). Reported: median, min and max wall time, median CPU time (user+sys)
+alike; each scenario gets a fresh XDG_CACHE_HOME, shared by its warm-ups and
+runs (history on, as by default). Reported: median, min and max wall time, median CPU time (user+sys)
 and the largest max RSS of the runthrough process, plus the lines it printed
 (the same for every binary, or the comparison is not of the same work).
 

@@ -568,7 +568,7 @@ impl Job {
                 return;
             }
         }
-        if msg.starts_with("❌ post step failed") {
+        if markers::is_post_step_failed(msg) {
             if let Some(s) = self
                 .steps
                 .iter_mut()
@@ -580,12 +580,11 @@ impl Job {
         }
         if let Some(e) = msg.strip_prefix("❌ ") {
             self.error.get_or_insert_with(|| e.to_string());
-        } else if let Some(e) = msg.strip_prefix("  ❗ ") {
+        } else if let Some(e) = markers::parse_error_annotation(msg) {
             self.error.get_or_insert_with(|| e.to_string());
         }
         // `  | ` marks a step's own output; other indented lines are runner notes.
-        let line = msg
-            .strip_prefix("  | ")
+        let line = markers::parse_output(msg)
             .or_else(|| msg.strip_prefix("  "))
             .unwrap_or(msg);
         self.output(line, t);
