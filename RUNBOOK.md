@@ -78,6 +78,18 @@ python3 -I scripts/act_suite.py /path/to/act target/debug/runthrough "$TMPDIR/ac
 
 It prints `PASS`/`FAIL` per case and a total; each case's log is in the output directory. The last result and the cases run with a swapped image are recorded in [docs/act-parity.md](docs/act-parity.md) (sixth pass); update it after a run.
 
+## Performance
+
+How fast a step's output reaches the terminal and the history is measured by `scripts/bench_output.py`, which runs `--host` jobs printing many lines (one job, `--no-history`, four parallel legs, 20 secrets) with binaries interleaved:
+
+```sh
+cargo build --release && cp target/release/runthrough /tmp/rt-new
+git stash && cargo build --release && cp target/release/runthrough /tmp/rt-old && git stash pop
+python3 -I scripts/bench_output.py -r 7 -n 500000 /tmp/rt-old /tmp/rt-new
+```
+
+Last result (4 vCPU Linux VM, stdout read through a pipe, median of 7, 500,000 lines): one job 9.96 s → 0.37 s, `--no-history` 6.54 s → 0.22 s, four parallel jobs 10.15 s → 0.31 s, 20 secrets 10.55 s → 0.32 s; max RSS 15 MB before and after. Compare medians from the same machine only; single runs vary by up to 30%.
+
 ## Releasing
 
 1. Bump `version` in `Cargo.toml` (and `Cargo.lock` with `cargo check`), add a `## <version>` section to `CHANGELOG.md`, commit, and push. The release fails without that section, which becomes the release notes (followed by GitHub's generated list of pull requests).

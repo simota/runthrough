@@ -108,7 +108,7 @@ pub struct RunShared {
     /// Values masked in every job's output: secrets and `::add-mask::` values.
     /// One list for the whole run, so a value masked in one job stays masked
     /// where its outputs or a called workflow print it.
-    pub masks: Arc<Mutex<Vec<String>>>,
+    pub masks: Arc<Mutex<commands::Masks>>,
     /// Records this run for `--dashboard`; `None` with `--no-history`.
     pub history: Option<Arc<history::Recorder>>,
 }
@@ -549,7 +549,7 @@ pub fn run_workflow(wf: &Workflow, cfg: &Config, only: Option<&str>) -> Result<(
         let run_name = expr::interpolate(run_name, &ctx)?;
         // GitHub refuses `secrets` in run-name; here it must at least not print one.
         let log = Logger::new(&wf.display_name(), "run-name", cfg);
-        let run_name = commands::mask(&run_name, &log.masks.lock().unwrap());
+        let run_name = log.masks.lock().unwrap().mask(&run_name).into_owned();
         if let Some(h) = &cfg.shared.history {
             h.record(json!({"wf": wf.display_name(), "run_name": run_name}));
         }
@@ -614,11 +614,47 @@ fn understudy_notes(wf: &Workflow, job: &Job) -> Vec<&'static str> {
     notes
 }
 
+thread_local! {
+    /// Lines `emit` holds while this thread handles a batch of step output.
+    static EMIT_BATCH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Print a log line. A closed stdout (`| head`) must not abort the run before
 /// containers are cleaned up, so write errors are ignored.
 fn emit(line: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stdout().lock(), "{line}");
+    let held = EMIT_BATCH.with_borrow_mut(|b| match b {
+        Some(b) => {
+            b.push_str(line);
+            b.push('\n');
+            true
+        }
+        None => false,
+    });
+    if !held {
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
+    }
+}
+
+/// Run `f` with what it `emit`s written to stdout at once when it returns:
+/// one write per batch of step output instead of one per line (stdout is
+/// line-buffered), and a batch stays together between other jobs' lines.
+fn emit_batch<R>(f: impl FnOnce() -> R) -> R {
+    struct Flush;
+    impl Drop for Flush {
+        fn drop(&mut self) {
+            use std::io::Write;
+            if let Some(b) = EMIT_BATCH.take() {
+                let _ = std::io::stdout().lock().write_all(b.as_bytes());
+            }
+        }
+    }
+    if EMIT_BATCH.with_borrow(Option::is_some) {
+        return f();
+    }
+    EMIT_BATCH.set(Some(String::new()));
+    let _flush = Flush;
+    f()
 }
 
 fn now_secs() -> f64 {
@@ -1624,7 +1660,7 @@ struct Logger {
     job: String,
     json: bool,
     quiet: bool,
-    masks: Arc<Mutex<Vec<String>>>,
+    masks: Arc<Mutex<commands::Masks>>,
     history: Option<Arc<history::Recorder>>,
 }
 
@@ -1659,11 +1695,11 @@ impl Logger {
     }
 
     fn line(&self, s: &str) {
-        let masks = self.masks.lock().unwrap();
         for l in s.split('\n') {
-            let l = commands::mask(l, &masks);
+            // Held only to mask: parallel jobs log at the same time.
+            let l = self.masks.lock().unwrap().mask(l);
             if let Some(h) = &self.history {
-                h.record(json!({"wf": self.workflow, "job": self.job, "msg": l}));
+                h.record_line(&self.workflow, &self.job, &l);
             }
             if self.json {
                 emit(&json!({"time": now_secs(), "workflow": self.workflow, "job": self.job, "msg": l}).to_string());
@@ -1676,7 +1712,7 @@ impl Logger {
     /// A step's `GITHUB_STEP_SUMMARY` (masked), for the dashboard's run summary.
     fn summary(&self, markdown: &str) {
         if let Some(h) = &self.history {
-            let markdown = commands::mask(markdown, &self.masks.lock().unwrap());
+            let markdown = self.masks.lock().unwrap().mask(markdown);
             h.record(json!({"wf": self.workflow, "job": self.job, "summary": markdown}));
         }
     }
@@ -1698,10 +1734,10 @@ impl Logger {
 /// Add `value` and each of its lines to `masks`. Output reaches the logger one
 /// line at a time, so a multi-line secret can only be matched line by line, as
 /// GitHub's runner does; blank lines are not masked.
-fn register_mask(masks: &mut Vec<String>, value: &str) {
+fn register_mask(masks: &mut commands::Masks, value: &str) {
     for m in std::iter::once(value).chain(value.lines()) {
-        if !m.trim().is_empty() && !masks.iter().any(|x| x == m) {
-            masks.push(m.to_string());
+        if !m.trim().is_empty() {
+            masks.add(m);
         }
     }
 }
@@ -4084,6 +4120,7 @@ impl<'a> JobRun<'a> {
                 }
             }
         };
+        let on_lines = &mut |lines: &[String]| emit_batch(|| lines.iter().for_each(|l| on_line(l)));
         if let Some((engine, name)) = self.copy_target() {
             self.sync_temp(engine, &name)?;
             engine.copy_in(&name, &files)?;
@@ -4092,18 +4129,22 @@ impl<'a> JobRun<'a> {
             engine.mkdir(&name, cwd)?;
         }
         let code = match &target {
-            Target::Backend(argv) => {
-                self.backend
-                    .exec(argv, &env, cwd, timeout, self.stop.as_deref(), on_line)?
-            }
+            Target::Backend(argv) => self.backend.exec_batched(
+                argv,
+                &env,
+                cwd,
+                timeout,
+                self.stop.as_deref(),
+                on_lines,
+            )?,
             Target::Container(name, build) => {
-                let code = Backend::Host.exec(
+                let code = Backend::Host.exec_batched(
                     &build(&env),
                     &IndexMap::new(),
                     cwd,
                     timeout,
                     self.stop.as_deref(),
-                    on_line,
+                    on_lines,
                 );
                 // A timeout or `cancel` kills only the `docker run` client, and
                 // `--rm` does not stop the container: remove it before reading
@@ -4448,11 +4489,11 @@ mod tests {
 
     #[test]
     fn multi_line_masks_are_registered_line_by_line() {
-        let mut masks = vec![];
+        let mut masks = commands::Masks::default();
         register_mask(&mut masks, "-----BEGIN-----\r\nAAA\n\n  \nBBB");
         register_mask(&mut masks, "AAA");
         assert_eq!(
-            masks,
+            masks.values(),
             [
                 "-----BEGIN-----\r\nAAA\n\n  \nBBB",
                 "-----BEGIN-----",
@@ -4460,7 +4501,7 @@ mod tests {
                 "BBB"
             ]
         );
-        assert_eq!(commands::mask("key BBB end", &masks), "key *** end");
+        assert_eq!(masks.mask("key BBB end"), "key *** end");
     }
 
     #[test]
@@ -4482,7 +4523,7 @@ mod tests {
             job: "j".into(),
             json: false,
             quiet: true,
-            masks: Arc::new(Mutex::new(vec![])),
+            masks: Arc::default(),
             history: None,
         };
         for _ in 0..1000 {
@@ -4490,7 +4531,7 @@ mod tests {
         }
         log.add_mask(String::new());
         log.add_mask("other".into());
-        assert_eq!(*log.masks.lock().unwrap(), ["s3cret", "other"]);
+        assert_eq!(log.masks.lock().unwrap().values(), ["s3cret", "other"]);
     }
 
     #[test]

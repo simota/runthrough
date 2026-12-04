@@ -8,6 +8,10 @@ Each release's section is published as its GitHub release notes (see [RUNBOOK.md
 
 - The cache server serves the cache service v2 API used by `actions/cache@v4`, on by default for jobs (`ACTIONS_CACHE_SERVICE_V2=true`), from the same store as the v1 API. BuildKit's `type=gha` cache (`docker/build-push-action`) goes through v2 as well; that path is built from its client's source and not yet confirmed with a real BuildKit run. A job-level `env: { ACTIONS_CACHE_SERVICE_V2: "" }` keeps that job on v1.
 
+### Changed
+
+- A step's output is passed on about 25 times faster: lines move from the step's pipes to the log in batches (each batch ends as soon as no further whole line is buffered, so no line waits), are printed with one write per batch, recorded without building a JSON value per line, and masked with one searcher for all secrets. A step printing 500,000 lines with history on took 10.0 s and now takes 0.37 s (`scripts/bench_output.py`); before, runthrough held back a step that printed faster than about 50,000 lines a second. Parallel jobs no longer wait on one another to log a line.
+
 ## 0.3.0
 
 ### Added
