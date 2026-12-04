@@ -109,7 +109,8 @@ pub struct RunShared {
     /// One list for the whole run, so a value masked in one job stays masked
     /// where its outputs or a called workflow print it.
     pub masks: Arc<Mutex<commands::Masks>>,
-    /// Records this run for `--dashboard`; `None` with `--no-history`.
+    /// Records this run for `--dashboard`; `None` with `--no-history` or
+    /// `--insecure-secrets`.
     pub history: Option<Arc<history::Recorder>>,
 }
 
@@ -1738,7 +1739,7 @@ impl Logger {
     /// A line a step printed; hidden with `--quiet`.
     fn output(&self, s: &str) {
         if !self.quiet {
-            self.line(&format!("  | {s}"));
+            self.line(&markers::output(s));
         }
     }
 
@@ -2738,8 +2739,7 @@ impl<'a> JobRun<'a> {
                 }
             };
             if r.code != 0 {
-                self.log
-                    .line(&format!("❌ post step failed (exit {})", r.code));
+                self.log.line(&markers::post_step_failed(r.code));
                 scope.failed = true;
             }
         }
@@ -4061,9 +4061,10 @@ impl<'a> JobRun<'a> {
                     env_adds.insert(k, v);
                 }
                 Some(Command::AddPath(p)) if unsecure => path_adds.push(p),
-                Some(Command::SetEnv(..) | Command::AddPath(_)) => log.line(
-                    "  ❗ the set-env and add-path commands are disabled; set ACTIONS_ALLOW_UNSECURE_COMMANDS=true or use GITHUB_ENV / GITHUB_PATH",
-                ),
+                Some(Command::SetEnv(..) | Command::AddPath(_)) => log.line(&markers::annotation(
+                    "error",
+                    "the set-env and add-path commands are disabled; set ACTIONS_ALLOW_UNSECURE_COMMANDS=true or use GITHUB_ENV / GITHUB_PATH",
+                )),
                 Some(Command::AddMask(m)) => log.add_mask(m),
                 Some(Command::Group(g)) => log.line(&format!("  ▼ {g}")),
                 Some(Command::EndGroup) => {}
@@ -4073,12 +4074,7 @@ impl<'a> JobRun<'a> {
                     }
                 }
                 Some(Command::Annotation { level, message }) => {
-                    let icon = match level.as_str() {
-                        "error" => "❗",
-                        "warning" => "⚠️ ",
-                        _ => "ℹ️ ",
-                    };
-                    log.line(&format!("  {icon} {message}"));
+                    log.line(&markers::annotation(&level, &message))
                 }
                 Some(Command::StopCommands(t)) => stop_token = Some(t),
                 Some(Command::AddMatcher(path)) => {
@@ -4092,7 +4088,8 @@ impl<'a> JobRun<'a> {
                             matchers::register(&mut job, new.clone());
                             matchers::register(&mut matchers, new);
                         }
-                        Err(e) => log.line(&format!("  ⚠️  add-matcher: {e:#}")),
+                        Err(e) => log
+                            .line(&markers::annotation("warning", &format!("add-matcher: {e:#}"))),
                     }
                 }
                 Some(Command::RemoveMatcher(owner)) => {
@@ -4105,12 +4102,8 @@ impl<'a> JobRun<'a> {
                         && line.to_ascii_lowercase().contains("connect");
                     for m in &mut matchers {
                         if let Some(issue) = m.feed(line) {
-                            let icon = match issue.severity.as_str() {
-                                "error" => "❗",
-                                "warning" => "⚠️ ",
-                                _ => "ℹ️ ",
-                            };
-                            log.line(&format!("  {icon} {}{}", issue.location(), issue.message));
+                            let text = format!("{}{}", issue.location(), issue.message);
+                            log.line(&markers::annotation(&issue.severity, &text));
                         }
                     }
                 }

@@ -19,7 +19,7 @@ install: ## Install the binary into ~/.cargo/bin (cargo install --path .)
 uninstall: ## Remove the installed binary
 	$(CARGO) uninstall runthrough
 
-test: ## Run unit and e2e tests (e2e needs bash and node)
+test: ## Run unit and e2e tests (e2e needs bash, node and git)
 	$(CARGO) test $(CARGO_FLAGS)
 
 lint: ## Check formatting and run clippy with warnings as errors

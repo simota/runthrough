@@ -2,7 +2,10 @@
 //! CLI) or the host.
 //!
 //! The job's scratch directory is bind-mounted at the *same absolute path* inside
-//! the container, so host and container paths are interchangeable.
+//! the container, so host and container paths are interchangeable. The job's
+//! volumes (RUNNER_TEMP, and the workspace through a VM's file sharing) and
+//! copy mode (a remote engine) keep those paths without sharing them with the
+//! host; the runner copies files across (`JobRun::sync_in`).
 
 use anyhow::{bail, Context, Result};
 use indexmap::IndexMap;

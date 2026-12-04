@@ -1,5 +1,6 @@
-//! The status lines the runner logs for jobs and steps, and their parsing:
-//! `history` rebuilds jobs and steps from them for the dashboard.
+//! The lines the runner logs for jobs and steps (status, step output,
+//! annotations), and their parsing: `history` rebuilds jobs and steps from
+//! them for the dashboard.
 
 const JOB_START: &str = "🚀 start job on ";
 const JOB_SKIPPED: &str = "⏭️  job skipped";
@@ -93,12 +94,48 @@ pub fn parse_step_end(msg: &str) -> Option<(&str, &'static str, Option<f64>)> {
         .iter()
         .find_map(|(p, st)| msg.strip_prefix(p).map(|rest| (rest, *st)))?;
     let (name, secs) = split_secs(rest);
+    // The suffix tells these apart from annotations, which share the icon.
     let name = match status {
-        "warning" => name.strip_suffix(" failed, continuing").unwrap_or(name),
-        "cancelled" => name.strip_suffix(" cancelled").unwrap_or(name),
+        "warning" => name.strip_suffix(" failed, continuing")?,
+        "cancelled" => name.strip_suffix(" cancelled")?,
         _ => name,
     };
     Some((name, status, secs))
+}
+
+/// `  | <line>`: a line a step printed.
+pub fn output(line: &str) -> String {
+    format!("  | {line}")
+}
+
+pub fn parse_output(msg: &str) -> Option<&str> {
+    msg.strip_prefix("  | ")
+}
+
+/// `  ❗ <text>` (`error`), `  ⚠️  <text>` (`warning`) or `  ℹ️  <text>` (any
+/// other level): a workflow command's or problem matcher's annotation, or a
+/// runner message about the step.
+pub fn annotation(level: &str, text: &str) -> String {
+    let icon = match level {
+        "error" => "❗",
+        "warning" => "⚠️ ",
+        _ => "ℹ️ ",
+    };
+    format!("  {icon} {text}")
+}
+
+/// The text of an `error` `annotation`.
+pub fn parse_error_annotation(msg: &str) -> Option<&str> {
+    msg.strip_prefix("  ❗ ")
+}
+
+/// `❌ post step failed (exit <code>)`: the newest running post step failed.
+pub fn post_step_failed(code: i32) -> String {
+    format!("❌ post step failed (exit {code})")
+}
+
+pub fn is_post_step_failed(msg: &str) -> bool {
+    msg.starts_with("❌ post step failed")
 }
 
 /// The line that closes a run: workflows and jobs by result, the wall time and,
@@ -186,6 +223,21 @@ mod tests {
             );
             let line = step_end("Wait for a", outcome, conclusion, None);
             assert_eq!(parse_step_end(&line), Some(("Wait for a", status, None)));
+        }
+    }
+
+    #[test]
+    fn step_lines_parse_back_and_annotations_are_no_step_ends() {
+        assert_eq!(parse_output(&output("| x")), Some("| x"));
+        assert_eq!(
+            parse_error_annotation(&annotation("error", "boom")),
+            Some("boom")
+        );
+        assert_eq!(parse_error_annotation(&annotation("warning", "w")), None);
+        assert!(is_post_step_failed(&post_step_failed(2)));
+        // `::warning::lint` in a step named `lint` does not end it.
+        for level in ["warning", "notice", "error"] {
+            assert_eq!(parse_step_end(&annotation(level, "lint")), None, "{level}");
         }
     }
 
