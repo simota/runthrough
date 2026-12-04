@@ -42,9 +42,10 @@ impl Recorder {
         meta.insert("started".into(), json!(now));
         meta.insert("pid".into(), json!(std::process::id()));
         std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
-        let log = Arc::new(Mutex::new(BufWriter::new(std::fs::File::create(
-            dir.join("log.jsonl"),
-        )?)));
+        let log = Arc::new(Mutex::new(BufWriter::with_capacity(
+            64 * 1024,
+            std::fs::File::create(dir.join("log.jsonl"))?,
+        )));
         // Lines are written in batches instead of one write per line under the
         // shared lock; this thread ends with the recorder.
         let weak = Arc::downgrade(&log);
@@ -63,6 +64,23 @@ impl Recorder {
         line.push('\n');
         // A full disk must not fail the run: history is best effort.
         let _ = self.log.lock().unwrap().write_all(line.as_bytes());
+    }
+
+    /// One log line of a job: the record `record` makes of
+    /// `{"wf", "job", "msg"}`, written without building a `Value` (this runs
+    /// for every line a step prints).
+    pub fn record_line(&self, workflow: &str, job: &str, msg: &str) {
+        let mut line = Vec::with_capacity(msg.len() + workflow.len() + job.len() + 48);
+        line.extend_from_slice(b"{\"wf\":");
+        let _ = serde_json::to_writer(&mut line, workflow);
+        line.extend_from_slice(b",\"job\":");
+        let _ = serde_json::to_writer(&mut line, job);
+        line.extend_from_slice(b",\"msg\":");
+        let _ = serde_json::to_writer(&mut line, msg);
+        line.extend_from_slice(b",\"t\":");
+        let _ = serde_json::to_writer(&mut line, &json!(now_secs()));
+        line.extend_from_slice(b"}\n");
+        let _ = self.log.lock().unwrap().write_all(&line);
     }
 
     /// The run's ID, as the dashboard's URLs name it.
@@ -906,5 +924,27 @@ mod tests {
         r.finish(true);
         let log = std::fs::read_to_string(r.dir.join("log.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 100);
+    }
+
+    #[test]
+    fn a_line_is_recorded_as_record_writes_it() {
+        let cache = tempfile::tempdir().unwrap();
+        let r = Recorder::start(cache.path(), Map::new()).unwrap();
+        let (wf, job, msg) = (
+            "w\"f/é",
+            "j\\b (1, x)",
+            "  | tab\there \u{1}\u{7f} ✓ \"q\" </script>",
+        );
+        r.record_line(wf, job, msg);
+        r.record(json!({"wf": wf, "job": job, "msg": msg}));
+        r.finish(true);
+        let log = std::fs::read_to_string(r.dir.join("log.jsonl")).unwrap();
+        let without_time = |l: &str| l[..l.rfind(",\"t\":").unwrap()].to_string();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(without_time(lines[0]), without_time(lines[1]));
+        let v: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v["msg"], msg);
+        assert!(v["t"].as_f64().unwrap() > 1e9);
     }
 }

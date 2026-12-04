@@ -820,6 +820,23 @@ impl Backend {
         stop: Option<&AtomicBool>,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<i32> {
+        self.exec_batched(argv, env, cwd, timeout, stop, &mut |lines| {
+            lines.iter().for_each(|l| on_line(l))
+        })
+    }
+
+    /// `exec`, handing over the output lines in batches: those read from the
+    /// pipe at once, each passed on as soon as no further whole line is
+    /// buffered, so batching never holds a line back.
+    pub fn exec_batched(
+        &self,
+        argv: &[String],
+        env: &IndexMap<String, String>,
+        cwd: &Path,
+        timeout: Option<Duration>,
+        stop: Option<&AtomicBool>,
+        on_lines: &mut dyn FnMut(&[String]),
+    ) -> Result<i32> {
         static PID_SEQ: AtomicUsize = AtomicUsize::new(0);
         // In a container, `docker exec` starts the command as a process group
         // leader; its PID is written where a later `exec` can find it.
@@ -882,7 +899,7 @@ impl Backend {
         let mut stopping: Option<Instant> = None;
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => on_line(&line),
+                Ok(lines) => on_lines(&lines),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -1017,30 +1034,44 @@ fn output_within(mut cmd: Command, timeout: Duration) -> std::io::Result<Option<
 /// wait, and so does the command writing to the pipe.
 const PENDING_LINES: usize = 1024;
 
+/// Most lines sent as one batch; `PENDING_LINES` of them may wait in all.
+const BATCH_LINES: usize = 256;
+
 /// Longest line passed on at once; a longer one (output without newlines, such
 /// as a progress bar redrawn with `\r`) arrives in pieces of this size.
 const MAX_LINE: u64 = 1 << 20;
 
-/// Forward stdout and stderr lines from a child into one channel.
-fn pump(child: &mut Child) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::sync_channel(PENDING_LINES);
-    fn spawn_reader<R: Read + Send + 'static>(r: R, tx: mpsc::SyncSender<String>) {
+/// Forward stdout and stderr lines from a child into one channel, in batches:
+/// a batch ends when the reader holds no further whole line, before it waits
+/// for more output, or at `BATCH_LINES`. Handing over one line at a time cost
+/// a thread wake-up per line, which bounded how fast a step could print.
+fn pump(child: &mut Child) -> mpsc::Receiver<Vec<String>> {
+    let (tx, rx) = mpsc::sync_channel(PENDING_LINES / BATCH_LINES);
+    fn spawn_reader<R: Read + Send + 'static>(r: R, tx: mpsc::SyncSender<Vec<String>>) {
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(r);
+            let mut reader = BufReader::with_capacity(64 * 1024, r);
             let mut buf = Vec::new();
+            let mut batch = Vec::new();
             while (&mut reader)
                 .take(MAX_LINE)
                 .read_until(b'\n', &mut buf)
                 .map(|n| n > 0)
                 .unwrap_or(false)
             {
-                let line = String::from_utf8_lossy(&buf)
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string();
-                if tx.send(line).is_err() {
-                    break;
-                }
+                batch.push(
+                    String::from_utf8_lossy(&buf)
+                        .trim_end_matches(['\n', '\r'])
+                        .to_string(),
+                );
                 buf.clear();
+                if (batch.len() >= BATCH_LINES || !reader.buffer().contains(&b'\n'))
+                    && tx.send(std::mem::take(&mut batch)).is_err()
+                {
+                    return;
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send(batch);
             }
         });
     }
@@ -1107,15 +1138,29 @@ mod tests {
         let rx = pump(&mut child);
         std::thread::sleep(Duration::from_millis(500));
         assert!(child.try_wait().unwrap().is_none(), "the command ran ahead");
-        assert_eq!(rx.iter().count(), 200_000);
+        assert_eq!(rx.iter().flatten().count(), 200_000);
         assert!(child.wait().unwrap().success());
+    }
+
+    /// A batch ends once no further whole line is buffered: lines printed
+    /// before a pause are passed on during it.
+    #[cfg(unix)]
+    #[test]
+    fn batches_never_wait_for_more_output() {
+        let mut child = piped("printf 'a\\nb\\npartial'; sleep 3; printf ' end\\nc\\n'");
+        let rx = pump(&mut child);
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first, ["a", "b"]);
+        let rest: Vec<String> = rx.iter().flatten().collect();
+        assert_eq!(rest, ["partial end", "c"]);
+        child.wait().unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn long_lines_arrive_in_pieces() {
         let mut child = piped("head -c 2500000 /dev/zero | tr '\\0' a; printf '\\nx\\n'");
-        let lines: Vec<String> = pump(&mut child).iter().collect();
+        let lines: Vec<String> = pump(&mut child).iter().flatten().collect();
         child.wait().unwrap();
         let lens: Vec<usize> = lines.iter().map(String::len).collect();
         assert_eq!(lens, [1 << 20, 1 << 20, 2_500_000 - (2 << 20), 1]);

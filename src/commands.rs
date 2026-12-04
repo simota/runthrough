@@ -132,6 +132,12 @@ pub fn mask(line: &str, masks: &[String]) -> String {
             from = start + line[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
+    redact(line, hits)
+}
+
+/// `line` with the byte ranges `hits` (merged where they overlap or touch)
+/// replaced by `***`.
+fn redact(line: &str, mut hits: Vec<(usize, usize)>) -> String {
     // Most lines hold no secret.
     if hits.is_empty() {
         return line.to_string();
@@ -154,6 +160,56 @@ pub fn mask(line: &str, masks: &[String]) -> String {
     }
     out.push_str(&line[copied..]);
     out
+}
+
+/// The values a run masks, with one searcher for all of them, built when a
+/// line is first masked after a change: `mask` looks for each value in turn,
+/// which every line of output paid for once per value.
+#[derive(Default)]
+pub struct Masks {
+    values: Vec<String>,
+    searcher: std::sync::OnceLock<Option<aho_corasick::AhoCorasick>>,
+}
+
+impl Masks {
+    #[cfg(test)]
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    /// Add `value` unless it is empty or already there.
+    pub fn add(&mut self, value: &str) {
+        if !value.is_empty() && !self.values.iter().any(|v| v == value) {
+            self.values.push(value.to_string());
+            self.searcher = std::sync::OnceLock::new();
+        }
+    }
+
+    /// `mask(line, self.values())`, borrowing `line` when nothing is masked.
+    pub fn mask<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.values.is_empty() {
+            return line.into();
+        }
+        let searcher = self.searcher.get_or_init(|| {
+            // Standard semantics report every occurrence of every value,
+            // overlapping ones included, as `mask` finds them.
+            aho_corasick::AhoCorasick::new(&self.values).ok()
+        });
+        match searcher {
+            Some(ac) => {
+                if !ac.is_match(line) {
+                    return line.into();
+                }
+                let hits = ac
+                    .find_overlapping_iter(line)
+                    .map(|m| (m.start(), m.end()))
+                    .collect();
+                redact(line, hits).into()
+            }
+            // Too large for the searcher: look for each value.
+            None => mask(line, &self.values).into(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +283,38 @@ mod tests {
         );
         assert_eq!(mask("aaaa é aa", &["aa".into()]), "*** é ***");
         assert_eq!(mask("no secret here", &["abc".into()]), "no secret here");
+    }
+
+    #[test]
+    fn masks_find_what_mask_finds() {
+        let cases: &[(&str, &[&str])] = &[
+            ("token=abc123 ok", &["abc123"]),
+            ("abcd bcd", &["abc", "bcd"]),
+            ("abcd bcd", &["bcd", "abc"]),
+            ("long=mypassword123", &["pass", "mypassword123"]),
+            ("aaaa é aa", &["aa"]),
+            ("ééé aéé", &["éé", "aé"]),
+            ("no secret here", &["abc"]),
+            ("abcdef", &["abc", "bcdef"]),
+            ("abcdef", &["abc", "def"]),
+            ("x", &[]),
+            ("ab ab", &["ab", "ab "]),
+        ];
+        for (line, values) in cases {
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            let mut masks = Masks::default();
+            for v in &values {
+                masks.add(v);
+            }
+            assert_eq!(masks.mask(line), mask(line, &values), "{line:?} {values:?}");
+        }
+        // A value added later is masked from then on.
+        let mut masks = Masks::default();
+        masks.add("one");
+        assert_eq!(masks.mask("one two"), "*** two");
+        masks.add("two");
+        masks.add("two");
+        assert_eq!(masks.values(), ["one", "two"]);
+        assert_eq!(masks.mask("one two"), "*** ***");
     }
 }
