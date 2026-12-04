@@ -395,7 +395,7 @@ pub enum CacheMode {
 }
 
 impl CacheMode {
-    const ALL: [CacheMode; 4] = [
+    pub const ALL: [CacheMode; 4] = [
         CacheMode::Read,
         CacheMode::Write,
         CacheMode::WriteOnly,
