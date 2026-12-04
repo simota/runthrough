@@ -26,7 +26,6 @@ struct MatcherDef {
 struct PatternDef {
     regexp: String,
     file: Option<usize>,
-    from_path: Option<usize>,
     line: Option<usize>,
     column: Option<usize>,
     severity: Option<usize>,
@@ -71,7 +70,6 @@ impl Issue {
 #[derive(Default, Clone)]
 struct Captured {
     file: Option<String>,
-    from_path: Option<String>,
     line: Option<String>,
     column: Option<String>,
     severity: Option<String>,
@@ -102,7 +100,7 @@ pub fn parse(json: &str) -> Result<Vec<ProblemMatcher>> {
             let Some(last) = m.pattern.last() else {
                 bail!("problem matcher '{}' has no patterns", m.owner);
             };
-            if last.message.is_none() && m.pattern.iter().all(|p| p.message.is_none()) {
+            if m.pattern.iter().all(|p| p.message.is_none()) {
                 bail!("problem matcher '{}' never captures a message", m.owner);
             }
             if m.pattern.iter().rev().skip(1).any(|p| p.looping) {
@@ -147,25 +145,22 @@ impl ProblemMatcher {
             if let Some(issue) = self.try_pattern(self.patterns.len() - 1, line) {
                 return issue;
             }
-            self.reset();
+            self.restart();
         }
         if let Some(issue) = self.try_pattern(self.next, line) {
             return issue;
         }
         if self.next > 0 {
             // A multi-line matcher that breaks off may start again on this line.
-            self.reset();
+            self.restart();
             return self.try_pattern(0, line).flatten();
         }
         None
     }
 
-    /// Note that a matcher is starting on a new step's output.
+    /// Forget a partial multi-line match: the matcher starts on a new step's
+    /// output, or the line broke the match off.
     pub fn restart(&mut self) {
-        self.reset();
-    }
-
-    fn reset(&mut self) {
         self.next = 0;
         self.captured = Captured::default();
     }
@@ -187,7 +182,6 @@ impl ProblemMatcher {
         let mut captured = earlier.clone();
         for (slot, group) in [
             (&mut captured.file, d.file),
-            (&mut captured.from_path, d.from_path),
             (&mut captured.line, d.line),
             (&mut captured.column, d.column),
             (&mut captured.severity, d.severity),
@@ -207,7 +201,7 @@ impl ProblemMatcher {
             self.captured = earlier;
             self.next = self.patterns.len();
         } else {
-            self.reset();
+            self.restart();
         }
         let Some(message) = captured.message else {
             return Some(None);

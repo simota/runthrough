@@ -13,8 +13,8 @@ Flag as **Important** only when a change can:
 
 - Diverge from GitHub's expression semantics in `src/expr.rs` (loose equality and coercion, case-insensitive comparison, `&&`/`||` returning operands, `.*` filters, status functions driven by `Ctx.failed`/`cancelled`).
 - Change which jobs run or in what order: stage grouping and `-j` closure in `src/planner.rs`, matrix `include`/`exclude`, the trigger filter in `src/main.rs`, or `if:`/`continue-on-error`/`fail-fast` handling in `src/runner.rs`.
-- Let a secret reach stdout: any output path in `src/runner.rs` that does not go through `Logger::line`, or a change to `mask` in `src/commands.rs` or to how `::add-mask::` values are registered.
-- Mis-propagate step state: `GITHUB_OUTPUT`/`ENV`/`PATH`/`STATE` file handling in `JobRun::exec`, env precedence (runner → workflow → job → CLI `--env` → step), or post steps not running in reverse order.
+- Let a secret reach stdout: any output path in `src/runner.rs` that does not go through `Logger::line`, or a change to `commands::Masks` (`add_secret`, `mask`) in `src/commands.rs` or to how secrets and `::add-mask::` values are registered with it.
+- Mis-propagate step state: `GITHUB_OUTPUT`/`ENV`/`PATH`/`STATE` file handling in `JobRun::exec_with`, env precedence (runner → workflow → job → CLI `--env` → `GITHUB_ENV` → step), or post steps not running in reverse order.
 - Write outside the job scratch root: `--bind` makes the workspace the user's real repository, `copy_repo` in `src/actions.rs` copies `.git`, and `src/backend.rs` relies on the scratch dir being mounted at the same absolute path in the container.
 - Change CLI behaviour scripts depend on: flag names or defaults in `Cli` (`src/main.rs`), exit codes (`0` ok, `1` job failed, `2` internal error), or the per-job summary line (`✅ CI / test: success`).
 - Break `make check` (`cargo check`, `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test`, whose `tests/e2e.rs` asserts on stdout text).
@@ -25,7 +25,7 @@ Everything else is a Nit or is not posted.
 
 A person reviews any change touching these, whatever the automated result:
 
-- `src/commands.rs` — holds `mask`; a regression prints users' secrets to their terminal and CI logs.
+- `src/commands.rs` — holds `Masks`; a regression prints users' secrets to their terminal and CI logs.
 - `src/backend.rs` — builds the `run` command line for `docker` and Apple's `container` (mounts, `--entrypoint`, options); a wrong mount exposes or modifies host paths.
 - `src/actions.rs` — clones and executes third-party action code into the shared action cache and copies the user's repository; a mistake runs the wrong code or writes into the user's tree.
 - `src/servers.rs` — listens on host ports (all interfaces for Apple containers) and writes uploaded caches and artifacts to disk; a path or bind mistake exposes or overwrites host files.
@@ -57,4 +57,4 @@ Start with the count: `<n> Important, <n> Nit, <n> Pre-existing`. When nothing n
 
 Rules promoted from repeated review comments, reverts and incidents. Each line names its source.
 
-- None yet (2 commits, no reverts or fix history).
+- None yet.
