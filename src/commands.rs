@@ -118,10 +118,12 @@ fn unescape_prop(s: &str) -> String {
         .replace("%25", "%")
 }
 
-/// Replace every secret / masked value with `***`. Like GitHub's runner, the
-/// values are all found in the line first and overlapping ones merged, so a
-/// shorter mask registered earlier cannot leave the rest of a longer one shown.
-pub fn mask(line: &str, masks: &[String]) -> String {
+/// Replace every value in `masks` with `***`, looking for each value in turn:
+/// the reference for `Masks::mask`, and its fallback when the values are too
+/// many for one searcher. Like GitHub's runner, the values are all found in the
+/// line first and overlapping ones merged, so a shorter mask registered earlier
+/// cannot leave the rest of a longer one shown.
+fn mask(line: &str, masks: &[String]) -> String {
     let mut hits: Vec<(usize, usize)> = Vec::new();
     for m in masks.iter().filter(|m| !m.is_empty()) {
         let mut from = 0;
@@ -163,8 +165,8 @@ fn redact(line: &str, mut hits: Vec<(usize, usize)>) -> String {
 }
 
 /// The values a run masks, with one searcher for all of them, built when a
-/// line is first masked after a change: `mask` looks for each value in turn,
-/// which every line of output paid for once per value.
+/// line is first masked after a change (looking for each value in turn cost
+/// every line of output once per value).
 #[derive(Default)]
 pub struct Masks {
     values: Vec<String>,
@@ -177,8 +179,21 @@ impl Masks {
         &self.values
     }
 
-    /// Add `value` unless it is empty or already there.
-    pub fn add(&mut self, value: &str) {
+    /// Mask the secret `value` and each of its lines. Output is masked one line
+    /// at a time, so a multi-line secret can only be matched line by line, as
+    /// GitHub's runner does; blank and whitespace-only lines are not masked.
+    pub fn add_secret(&mut self, value: &str) {
+        for m in std::iter::once(value).chain(value.lines()) {
+            if !m.trim().is_empty() {
+                self.add(m);
+            }
+        }
+    }
+
+    /// Add `value` unless it is empty or already there; a value registered
+    /// again (actions often set the same secret on every call) does not add to
+    /// the work of every line.
+    fn add(&mut self, value: &str) {
         if !value.is_empty() && !self.values.iter().any(|v| v == value) {
             self.values.push(value.to_string());
             self.searcher = std::sync::OnceLock::new();
@@ -316,5 +331,24 @@ mod tests {
         masks.add("two");
         assert_eq!(masks.values(), ["one", "two"]);
         assert_eq!(masks.mask("one two"), "*** ***");
+    }
+
+    #[test]
+    fn multi_line_secrets_are_masked_line_by_line() {
+        let mut masks = Masks::default();
+        masks.add_secret("-----BEGIN-----\r\nAAA\n\n  \nBBB");
+        masks.add_secret("AAA");
+        masks.add_secret("  ");
+        masks.add_secret("");
+        assert_eq!(
+            masks.values(),
+            [
+                "-----BEGIN-----\r\nAAA\n\n  \nBBB",
+                "-----BEGIN-----",
+                "AAA",
+                "BBB"
+            ]
+        );
+        assert_eq!(masks.mask("key BBB end"), "key *** end");
     }
 }

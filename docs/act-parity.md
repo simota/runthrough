@@ -296,5 +296,5 @@ with runthrough before the fix.
   multi-line patterns with `loop`, `severity` from a group or the matcher's default. Matching
   lines are logged as annotations (`❗` / `⚠️` / `ℹ️` with `file:line:col`). Patterns use the
   `regex` crate, so .NET-only syntax (look-around, back-references) is rejected when added;
-  `fromPath` is parsed but not used to resolve `file`
+  `fromPath` is ignored, so `file` is not resolved against it
 

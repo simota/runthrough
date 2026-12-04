@@ -1057,14 +1057,12 @@ fn start_history(
     servers: &servers::Servers,
     given: &Given,
 ) -> Option<Arc<history::Recorder>> {
-    let masks: Vec<String> = given
-        .secrets
-        .values()
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .collect();
+    let mut masks = commands::Masks::default();
+    for s in given.secrets.values() {
+        masks.add_secret(s);
+    }
     let argv: Vec<String> = std::env::args()
-        .map(|a| commands::mask(&a, &masks))
+        .map(|a| masks.mask(&a).into_owned())
         .collect();
     let workflows: Vec<serde_json::Value> = selected
         .iter()
@@ -1108,7 +1106,7 @@ fn start_history(
     // What the run was given, for the dashboard: secrets by name only.
     let masked = |kv: &IndexMap<String, String>| -> IndexMap<String, String> {
         kv.iter()
-            .map(|(k, v)| (k.clone(), commands::mask(v, &masks)))
+            .map(|(k, v)| (k.clone(), masks.mask(v).into_owned()))
             .collect()
     };
     meta.insert(

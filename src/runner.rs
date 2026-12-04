@@ -1680,7 +1680,7 @@ impl Logger {
         if !cfg.insecure_secrets {
             let mut masks = cfg.shared.masks.lock().unwrap();
             for s in cfg.secrets.values() {
-                register_mask(&mut masks, s);
+                masks.add_secret(s);
             }
         }
         Logger {
@@ -1724,21 +1724,9 @@ impl Logger {
         }
     }
 
-    /// Register a value to mask; one registered before (actions often set the
-    /// same secret on every call) does not add to the work of every line.
+    /// Mask `m` (an `::add-mask::` value) from now on, in every job of the run.
     fn add_mask(&self, m: String) {
-        register_mask(&mut self.masks.lock().unwrap(), &m);
-    }
-}
-
-/// Add `value` and each of its lines to `masks`. Output reaches the logger one
-/// line at a time, so a multi-line secret can only be matched line by line, as
-/// GitHub's runner does; blank lines are not masked.
-fn register_mask(masks: &mut commands::Masks, value: &str) {
-    for m in std::iter::once(value).chain(value.lines()) {
-        if !m.trim().is_empty() {
-            masks.add(m);
-        }
+        self.masks.lock().unwrap().add_secret(&m);
     }
 }
 
@@ -4485,23 +4473,6 @@ mod tests {
         );
         assert!(at("start 2") > at("start 1") && at("start 3") > at("start 2"));
         assert_eq!(most.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn multi_line_masks_are_registered_line_by_line() {
-        let mut masks = commands::Masks::default();
-        register_mask(&mut masks, "-----BEGIN-----\r\nAAA\n\n  \nBBB");
-        register_mask(&mut masks, "AAA");
-        assert_eq!(
-            masks.values(),
-            [
-                "-----BEGIN-----\r\nAAA\n\n  \nBBB",
-                "-----BEGIN-----",
-                "AAA",
-                "BBB"
-            ]
-        );
-        assert_eq!(masks.mask("key BBB end"), "key *** end");
     }
 
     #[test]
