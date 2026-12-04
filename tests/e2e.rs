@@ -1,4 +1,4 @@
-//! Runs the fixture repository's workflows on the host (requires `bash` and `node`).
+//! Runs the fixture repository's workflows on the host (requires `bash`, `node` and `git`).
 //! Tests marked `#[ignore]` need local port binding or a container engine; run them
 //! with `cargo test -- --ignored` outside a sandbox.
 
@@ -1388,6 +1388,30 @@ fn parallel_children_run_pre_hooks_in_the_pre_phase() {
     assert!(pre < group, "{out}");
     assert!(out.contains("main saw pre"), "{out}");
     assert_eq!(out.matches("pre hook ran").count(), 1, "{out}");
+}
+
+/// A local action exists only after checkout, also when `uses` is an
+/// expression: the pre phase leaves it to run its pre hook in place.
+#[test]
+fn local_actions_named_by_an_expression_skip_the_pre_phase() {
+    let repo = TempRepo::new();
+    let action = repo.path().join("act");
+    std::fs::create_dir_all(&action).unwrap();
+    std::fs::write(
+        action.join("action.yml"),
+        "name: p\nruns:\n  using: node20\n  pre: pre.js\n  main: main.js\n",
+    )
+    .unwrap();
+    std::fs::write(action.join("pre.js"), "console.log('local pre ran');\n").unwrap();
+    std::fs::write(action.join("main.js"), "console.log('local main ran');\n").unwrap();
+    repo.workflow(
+        "w.yml",
+        "on: push\njobs:\n  w:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: ${{ format('./{0}', 'act') }}\n",
+    );
+    let out = repo.run(&["--host", "--no-cache-server"]);
+    assert!(out.contains("w.yml / w: success"), "{out}");
+    let pre = out.find("local pre ran").expect(&out);
+    assert!(pre < out.find("local main ran").expect(&out), "{out}");
 }
 
 #[test]
