@@ -156,8 +156,12 @@ impl Step {
             })
     }
 
-    /// The `steps` context ID of a step without `id`, at `place` (see `leaves`).
-    pub fn default_id(place: (usize, Option<usize>)) -> String {
+    /// The step's `steps` context ID: its `id`, else one made from its `place`
+    /// (see `leaves`).
+    pub fn context_id(&self, place: (usize, Option<usize>)) -> String {
+        if let Some(id) = &self.id {
+            return id.clone();
+        }
         match place {
             (i, None) => format!("__{i}"),
             (i, Some(j)) => format!("__{i}_{j}"),

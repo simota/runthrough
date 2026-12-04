@@ -146,6 +146,23 @@ pub struct CallFrame {
 pub const SIMULATED_TOKEN: &str = "ghs_runthroughSimulatedToken0000000000";
 
 impl Config {
+    /// Whether `aref` is `actions/checkout` and runthrough emulates it
+    /// (`checkout`) instead of running the action: nothing to fetch, no pre hook.
+    fn emulates_checkout(&self, aref: &ActionRef) -> bool {
+        aref.is_checkout() && self.skip_checkout
+    }
+
+    /// Whether this job leg is cancelled: by fail-fast or a timeout (`cancel`),
+    /// or by a newer run taking a concurrency group it holds.
+    fn cancelled(&self, cancel: &AtomicBool) -> bool {
+        cancel.load(Ordering::SeqCst)
+            || self
+                .frame
+                .cancelled_by
+                .iter()
+                .any(|(_, f)| f.load(Ordering::SeqCst))
+    }
+
     /// Whether job `id` gets the engine's socket.
     fn gets_engine_socket(&self, id: &str) -> bool {
         self.engine_socket.is_some()
@@ -327,6 +344,25 @@ impl Drop for HostClaimGuard<'_> {
     }
 }
 
+/// How a job leg is named in logs, history and `--reuse` keys: its ID, followed
+/// by its matrix values for a matrix leg (`test (linux, 18)`).
+fn leg_label(id: &str, combo: &Map<String, Value>) -> String {
+    if combo.is_empty() {
+        return id.to_string();
+    }
+    let vals: Vec<String> = combo.values().map(expr::to_string).collect();
+    format!("{id} ({})", vals.join(", "))
+}
+
+/// The image of a service spec (`image:`, or the spec itself when it is a
+/// string); `None` without one. GitHub skips a service whose image is empty.
+fn service_image(spec: &Value) -> Option<String> {
+    match spec {
+        Value::String(s) => Some(s.clone()),
+        _ => spec.get("image").map(expr::to_string),
+    }
+}
+
 /// The host ports `job` publishes (see `PortClaim`); `None` when it publishes none.
 fn port_claim(id: &str, job: &Job, ctx: &Ctx, cfg: &Config) -> Option<PortClaim> {
     if cfg.gets_engine_socket(id) {
@@ -336,10 +372,7 @@ fn port_claim(id: &str, job: &Job, ctx: &Ctx, cfg: &Config) -> Option<PortClaim>
         .services
         .values()
         .filter_map(|spec| expr::interpolate_json(&yaml_to_json(spec), ctx).ok())
-        .filter(|spec| {
-            spec.get("image")
-                .is_none_or(|i| !expr::to_string(i).is_empty())
-        })
+        .filter(|spec| service_image(spec).is_none_or(|i| !i.is_empty()))
         .filter_map(|spec| spec.get("ports").and_then(Value::as_array).cloned())
         .flatten()
         .flat_map(|p| fixed_host_ports(&expr::to_string(&p)))
@@ -368,16 +401,17 @@ struct ConcurrencyGroup {
 const MAX_PENDING: usize = 100;
 
 impl Concurrency {
-    /// Wait until `ticket` holds `group`; `None` when it was cancelled while
-    /// pending. Setting `ticket` later means the holder was cancelled.
+    /// Wait until `ticket` holds the group `key` (lowercased: group names are
+    /// case-insensitive); `None` when it was cancelled while pending. Setting
+    /// `ticket` later means the holder was cancelled.
     fn enter(
         &self,
-        group: &str,
+        key: &str,
         cancel_in_progress: bool,
         queue_max: bool,
         ticket: &Arc<AtomicBool>,
     ) -> Option<ConcurrencyGuard<'_>> {
-        let key = group.to_lowercase();
+        let key = key.to_string();
         let mut groups = self.groups.lock().unwrap();
         let g = groups.entry(key.clone()).or_default();
         if cancel_in_progress {
@@ -476,7 +510,7 @@ fn with_concurrency<T>(
     let _held = match cfg
         .shared
         .concurrency
-        .enter(&group, cancel_in_progress, queue_max, &ticket)
+        .enter(&key, cancel_in_progress, queue_max, &ticket)
     {
         Some(g) => g,
         None => {
@@ -534,7 +568,7 @@ impl JobOutcome {
     }
 }
 
-/// Each job's result by job ID, in the order the jobs finished their stage.
+/// Each job's result by job ID, stage by stage, in the planner's order within a stage.
 pub type JobResults = Vec<(String, JobResult)>;
 
 /// Run every planned job; returns `true` when nothing failed, and each job's result.
@@ -949,12 +983,7 @@ fn run_job(
     cancel: &AtomicBool,
 ) -> JobOutcome {
     let job = &wf.jobs[id];
-    let label = if combo.is_empty() {
-        id.to_string()
-    } else {
-        let vals: Vec<String> = combo.values().map(expr::to_string).collect();
-        format!("{id} ({})", vals.join(", "))
-    };
+    let label = leg_label(id, combo);
     let log = Logger::new(&wf.display_name(), &label, cfg);
     ctx.set("matrix", Value::Object(combo.clone()));
     ctx.set("strategy", strategy);
@@ -966,25 +995,18 @@ fn run_job(
     }
     // Cancelled while waiting for a slot (fail-fast, or a newer run taking its
     // concurrency group): give the group up instead of holding it.
-    let cancelled = || {
-        cancel.load(Ordering::SeqCst)
-            || cfg
-                .frame
-                .cancelled_by
-                .iter()
-                .any(|(_, f)| f.load(Ordering::SeqCst))
-    };
+    let cancelled = || cfg.cancelled(cancel);
     // Taken before the slot, so a host job waiting here does not hold one.
     // `--host` runs every job in place of its container, in parallel as in act;
     // only jobs whose `runs-on` maps to the host stand for a runner machine.
-    let on_host = !cfg.force_host
-        && job.container.is_none()
-        && runs_on_labels(job, &ctx)
-            .and_then(|labels| resolve_platform(&labels, cfg))
-            .is_ok_and(|platform| platform.is_none());
+    // The image `runs-on` maps to (`None`: the host), for a job without
+    // `container:`; resolved before the workflow `env`, which `runs-on` cannot use.
+    let platform = runs_on_labels(job, &ctx).and_then(|labels| resolve_platform(&labels, cfg));
+    let on_host = !cfg.force_host && job.container.is_none() && matches!(platform, Ok(None));
+    // Who holds the host or a port, for the jobs waiting on it.
+    let holder = format!("{} / {label}", wf.display_name());
     let _host = match on_host {
         true => {
-            let holder = format!("{} / {label}", wf.display_name());
             let waiting = |holder: &str| {
                 log.line(&format!(
                     "⏳ waiting for {holder}: the host runs one job at a time"
@@ -1013,7 +1035,6 @@ fn run_job(
                     "⏳ waiting for {holder} to free host ports this job publishes"
                 ))
             };
-            let holder = format!("{} / {label}", wf.display_name());
             let Some(guard) = cfg
                 .shared
                 .host_ports
@@ -1070,6 +1091,7 @@ fn run_job(
         log.clone(),
         cancel,
         reuse_name,
+        platform,
     ) {
         Ok(r) => r,
         Err(e) if e.downcast_ref::<NoPlatform>().is_some() => {
@@ -1202,7 +1224,7 @@ fn prefetch_actions(cfg: &Config, steps: &[Step], ctx: &Ctx, depth: usize) {
         let Ok(aref) = ActionRef::parse(&uses) else {
             continue;
         };
-        if aref.is_checkout() && cfg.skip_checkout {
+        if cfg.emulates_checkout(&aref) {
             continue;
         }
         let ActionRef::Remote {
@@ -1429,12 +1451,7 @@ fn run_reusable(
     mut ctx: Ctx,
 ) -> JobOutcome {
     let job = &wf.jobs[id];
-    let label = if combo.is_empty() {
-        id.to_string()
-    } else {
-        let vals: Vec<String> = combo.values().map(expr::to_string).collect();
-        format!("{id} ({})", vals.join(", "))
-    };
+    let label = leg_label(id, combo);
     let log = Logger::new(&wf.display_name(), &label, cfg);
     ctx.set("matrix", Value::Object(combo.clone()));
     let result = (|| -> Result<JobOutcome> {
@@ -1850,7 +1867,8 @@ struct JobRun<'a> {
     cancel: &'a AtomicBool,
     /// Numbers `files/<seq>` and step scripts; shared with background steps.
     seq: Arc<AtomicUsize>,
-    /// Set by a `cancel` step to stop this background step's process.
+    /// Set to stop this background step's process: by a `cancel` step, or when
+    /// the job is cancelled while the step runs.
     stop: Option<Arc<AtomicBool>>,
     /// `ImageOS` for the job's runs-on labels.
     image_os: String,
@@ -1881,7 +1899,6 @@ struct JobRun<'a> {
     job_ctx: Value,
     /// `ACTIONS_*` variables for the cache and artifact servers.
     service_env: Vec<(String, String)>,
-    reuse: bool,
     /// Problem matchers added with `::add-matcher::`; job-wide, shared with forks.
     matchers: Arc<Mutex<Vec<ProblemMatcher>>>,
 }
@@ -1896,6 +1913,33 @@ struct JobResources {
     network_created: Option<String>,
     /// Volumes this job created (not the shared tool cache volume).
     volumes: Vec<String>,
+}
+
+/// What a `JobRun::start` in progress has created: removed when the start
+/// fails (dropped before `keep`), handed to the `JobRun` when it succeeds.
+struct Starting {
+    engine: Engine,
+    resources: JobResources,
+    /// The job container, once started.
+    container: Option<String>,
+}
+
+impl Starting {
+    /// The start succeeded: the job's resources, for `JobRun::cleanup`.
+    fn keep(mut self) -> JobResources {
+        self.container = None;
+        std::mem::take(&mut self.resources)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        // The container goes first: a volume in use cannot be removed.
+        if let Some(c) = &self.container {
+            self.engine.remove(c);
+        }
+        self.resources.release(self.engine, false);
+    }
 }
 
 impl JobResources {
@@ -1931,13 +1975,8 @@ fn start_services(
     let mut services = Map::new();
     for (svc, spec) in &job.services {
         let spec = expr::interpolate_json(&yaml_to_json(spec), ctx)?;
-        let image = match &spec {
-            Value::String(s) => s.clone(),
-            _ => spec
-                .get("image")
-                .map(expr::to_string)
-                .with_context(|| format!("service '{svc}' needs an image"))?,
-        };
+        let image =
+            service_image(&spec).with_context(|| format!("service '{svc}' needs an image"))?;
         if image.is_empty() {
             continue; // GitHub skips services whose image evaluates to ""
         }
@@ -2134,15 +2173,14 @@ struct JobContainer {
 }
 
 /// Read `job.container`, or pick a platform from `runs-on` when there is none.
-fn job_container(job: &Job, ctx: &Ctx, cfg: &Config) -> Result<JobContainer> {
+fn job_container(
+    job: &Job,
+    ctx: &Ctx,
+    cfg: &Config,
+    platform: Result<Option<String>>,
+) -> Result<JobContainer> {
     let (image, env, options, volumes, mut credentials) = match &job.container {
-        None => (
-            resolve_platform(&runs_on_labels(job, ctx)?, cfg)?,
-            IndexMap::new(),
-            None,
-            vec![],
-            None,
-        ),
+        None => (platform?, IndexMap::new(), None, vec![], None),
         Some(c) => {
             let c = expr::interpolate_json(&yaml_to_json(c), ctx)?;
             let (img, rest) = match &c {
@@ -2292,6 +2330,7 @@ impl<'a> JobRun<'a> {
         log: Logger,
         cancel: &'a AtomicBool,
         reuse_name: Option<String>,
+        platform: Result<Option<String>>,
     ) -> Result<JobRun<'a>> {
         let workspace = if cfg.bind {
             cfg.repo.root.clone()
@@ -2323,7 +2362,7 @@ impl<'a> JobRun<'a> {
             options,
             volumes,
             credentials,
-        } = job_container(job, &ctx, cfg)?;
+        } = job_container(job, &ctx, cfg, platform)?;
         let base_name = reuse_name.clone().unwrap_or_else(|| {
             format!(
                 "runthrough-{}-{}-{}",
@@ -2359,25 +2398,30 @@ impl<'a> JobRun<'a> {
         {
             network = Some("host".into());
         }
-        let mut resources = JobResources::default();
+        // Everything created from here on is removed if the start fails.
+        let mut starting = Starting {
+            engine: cfg.engine,
+            resources: JobResources::default(),
+            container: None,
+        };
         if !job.services.is_empty() && network.is_none() {
             let n = format!("{base_name}-net");
             match cfg.engine.network_create(&n) {
-                Ok(()) => resources.network_created = Some(n.clone()),
+                Ok(()) => starting.resources.network_created = Some(n.clone()),
                 Err(e) if !reuse => return Err(e),
                 Err(_) => {} // a reused job's network already exists
             }
             network = Some(n);
         }
-        let started_services =
-            start_services(cfg, job, &ctx, &log, &base_name, &network, &mut resources);
-        let services_ctx = match started_services {
-            Ok(services) => services,
-            Err(e) => {
-                resources.release(cfg.engine, false);
-                return Err(e);
-            }
-        };
+        let services_ctx = start_services(
+            cfg,
+            job,
+            &ctx,
+            &log,
+            &base_name,
+            &network,
+            &mut starting.resources,
+        )?;
 
         // Fetch remote actions before the job container starts: a clone written
         // into the mounted action cache afterwards may not be visible inside the
@@ -2398,7 +2442,7 @@ impl<'a> JobRun<'a> {
         let mut job_volumes = vec![];
         if image.is_some() && cfg.engine.needs_temp_volume() && !cfg.copy_mode {
             job_volumes.push((format!("{base_name}-temp"), root.join("runner-temp")));
-            if cfg.engine.shares_files_through_vm() && !cfg.bind && !cfg.gets_engine_socket(id) {
+            if cfg.engine.shares_files_through_vm() && !cfg.bind && !engine_socket {
                 job_volumes.push((format!("{base_name}-workspace"), workspace.clone()));
             }
         }
@@ -2406,13 +2450,8 @@ impl<'a> JobRun<'a> {
         let mut os_release = None;
         if let Some(image) = &image {
             let platform = cfg.container_platform.as_deref();
-            if let Err(e) = cfg
-                .engine
-                .ensure_image(image, cfg.pull, platform, credentials.as_ref())
-            {
-                resources.release(cfg.engine, false);
-                return Err(e);
-            }
+            cfg.engine
+                .ensure_image(image, cfg.pull, platform, credentials.as_ref())?;
             os_release = image_os_release(cfg, image);
         }
         let cache_key = tool_cache_key(os_release.as_deref());
@@ -2426,7 +2465,7 @@ impl<'a> JobRun<'a> {
                     for (vol, path) in copy_volumes(&base_name, root, &cfg.action_cache) {
                         cfg.engine.volume_create(&vol)?;
                         extra_volumes.push(format!("{vol}:{}", path.display()));
-                        resources.volumes.push(vol);
+                        starting.resources.volumes.push(vol);
                     }
                     let tool_volume = format!("{TOOL_CACHE_VOLUME}-{cache_key}");
                     cfg.engine.volume_create(&tool_volume)?;
@@ -2449,10 +2488,12 @@ impl<'a> JobRun<'a> {
                     for (vol, path) in &job_volumes {
                         cfg.engine.volume_create(vol)?;
                         extra_volumes.push(format!("{vol}:{}", path.display()));
-                        resources.volumes.push(vol.clone());
+                        starting.resources.volumes.push(vol.clone());
                     }
                     mounts = job_mounts(cfg, root);
                 }
+                // A run that fails part way can leave the container behind.
+                starting.container = Some(base_name.clone());
                 Backend::start_container(ContainerSpec {
                     engine: cfg.engine,
                     image: &image,
@@ -2476,29 +2517,17 @@ impl<'a> JobRun<'a> {
                 })
             }
         };
-        let backend = match backend.and_then(|b| {
-            if let (true, Backend::Container(c)) = (cfg.copy_mode, &b) {
+        let backend = backend?;
+        if let Backend::Container(c) = &backend {
+            if cfg.copy_mode {
                 c.engine.copy_in(&c.name, root)?;
             }
             // A new volume is root-owned; any container user must write to it.
-            if let Backend::Container(c) = &b {
-                for (_, path) in &job_volumes {
-                    c.engine.mkdir(&c.name, path)?;
-                }
+            for (_, path) in &job_volumes {
+                c.engine.mkdir(&c.name, path)?;
             }
-            Ok(b)
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                // The container goes first: a volume in use cannot be removed.
-                if !job_volumes.is_empty() || cfg.copy_mode {
-                    cfg.engine.remove(&base_name);
-                }
-                resources.release(cfg.engine, false);
-                return Err(e);
-            }
-        };
-        add_service_hosts(&backend, &resources.services)?;
+        }
+        add_service_hosts(&backend, &starting.resources.services)?;
         // An Ubuntu image says which release it is (act-latest follows GitHub's
         // ubuntu-latest); otherwise the runs-on label decides.
         let image_os = os_release
@@ -2572,12 +2601,11 @@ impl<'a> JobRun<'a> {
             cancel,
             seq: Arc::new(AtomicUsize::new(0)),
             stop: None,
-            resources,
+            resources: starting.keep(),
             network,
             job_volumes,
             job_ctx,
             service_env,
-            reuse,
             image_os,
             tool_cache_lock,
             tool_cache_locked: false,
@@ -2652,10 +2680,12 @@ impl<'a> JobRun<'a> {
         Ok(())
     }
 
-    /// Stop the job container (unless reused), its services, network and volumes.
+    /// Remove the job container, its services, network and volumes; with
+    /// `--reuse`, only the services (the rest is kept for the next run).
     fn cleanup(&self) {
         self.backend.stop();
-        self.resources.release(self.cfg.engine, self.reuse);
+        self.resources
+            .release(self.cfg.engine, self.cfg.reuse_dir.is_some());
     }
 
     fn execute(&mut self, job: &Job) -> Result<JobOutcome> {
@@ -2693,7 +2723,6 @@ impl<'a> JobRun<'a> {
         // Post steps run in reverse registration order.
         while let Some(p) = self.post.pop() {
             let mut ctx = self.ctx_for(&scope);
-            ctx.failed = scope.failed;
             ctx.set("inputs", p.inputs.clone());
             if !expr::evaluate_if(Some(p.cond.as_deref().unwrap_or("always()")), &ctx)? {
                 continue;
@@ -2763,30 +2792,30 @@ impl<'a> JobRun<'a> {
 
     /// Cancelled by fail-fast, a timeout, or a newer run taking a concurrency group.
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-            || self
-                .cfg
-                .frame
-                .cancelled_by
-                .iter()
-                .any(|(_, f)| f.load(Ordering::SeqCst))
+        self.cfg.cancelled(self.cancel)
     }
 
     /// Run the `pre` hooks of the job's top-level actions, in step order.
     fn run_pre_phase(&mut self, steps: &[Step], scope: &mut Scope) -> Result<()> {
         for (key, step) in Step::leaves(steps) {
             let Some(uses) = &step.uses else { continue };
+            let mut ctx = self.ctx_for(scope);
             // Only remote actions exist before the job runs; local ones (`./…`)
-            // appear after checkout and run their pre hook in place.
-            if uses.starts_with("./") || uses.starts_with("../") || uses.starts_with("docker://") {
+            // appear after checkout and run their pre hook in place, and Docker
+            // actions have none. A `uses` that does not resolve fails in the
+            // main phase.
+            let remote = expr::interpolate(uses, &ctx)
+                .ok()
+                .and_then(|u| ActionRef::parse(&u).ok())
+                .is_some_and(|aref| matches!(aref, ActionRef::Remote { .. }));
+            if !remote {
                 continue;
             }
-            let mut ctx = self.ctx_for(scope);
             let cond = step.if_cond.as_ref().map(yaml_scalar_to_string);
             if !expr::evaluate_if(cond.as_deref(), &ctx).unwrap_or(false) {
                 continue;
             }
-            let step_id = step.id.clone().unwrap_or_else(|| Step::default_id(key));
+            let step_id = step.context_id(key);
             self.pre_phase = true;
             self.top_step = Some(key);
             let r = self.run_step(step, &step_id, scope, &mut ctx, None);
@@ -2804,16 +2833,10 @@ impl<'a> JobRun<'a> {
     }
 
     /// A composite action's steps.
-    fn run_steps(
-        &mut self,
-        steps: &[Step],
-        scope: &mut Scope,
-        deadline: Option<Instant>,
-    ) -> Result<()> {
+    fn run_steps(&mut self, steps: &[Step], scope: &mut Scope, deadline: Option<Instant>) {
         for (i, step) in steps.iter().enumerate() {
             self.run_listed_step(i, step, scope, deadline);
         }
-        Ok(())
     }
 
     /// A job's steps, including `background` steps run on their own threads and
@@ -2831,10 +2854,7 @@ impl<'a> JobRun<'a> {
         let mut running: Vec<Background<'scope>> = Vec::new();
         let limit = Arc::new(Slots::new(MAX_BACKGROUND_STEPS));
         for (i, step) in steps.iter().enumerate() {
-            let step_id = step
-                .id
-                .clone()
-                .unwrap_or_else(|| Step::default_id((i, None)));
+            let step_id = step.context_id((i, None));
             if step.wait.is_some() || step.wait_all.is_some() {
                 let ids = step.wait.is_some().then(|| step.wait_ids());
                 let label = match &ids {
@@ -2882,10 +2902,7 @@ impl<'a> JobRun<'a> {
                 self.log.line(&markers::step_start(&name));
                 let mut ids = Vec::new();
                 for (j, child) in group.iter().enumerate() {
-                    let id = child
-                        .id
-                        .clone()
-                        .unwrap_or_else(|| Step::default_id((i, Some(j))));
+                    let id = child.context_id((i, Some(j)));
                     ids.push(id.clone());
                     self.top_step = Some((i, Some(j)));
                     self.spawn_background(
@@ -3168,7 +3185,6 @@ impl<'a> JobRun<'a> {
             job_volumes: self.job_volumes.clone(),
             job_ctx: self.job_ctx.clone(),
             service_env: self.service_env.clone(),
-            reuse: self.reuse,
             matchers: self.matchers.clone(),
         }
     }
@@ -3182,10 +3198,7 @@ impl<'a> JobRun<'a> {
         deadline: Option<Instant>,
     ) {
         self.top_step = (!scope.composite).then_some((i, None));
-        let step_id = step
-            .id
-            .clone()
-            .unwrap_or_else(|| Step::default_id((i, None)));
+        let step_id = step.context_id((i, None));
         let mut ctx = self.ctx_for(scope);
         let name = self.step_name(step, &ctx);
         let cond = step.if_cond.as_ref().map(yaml_scalar_to_string);
@@ -3296,7 +3309,7 @@ impl<'a> JobRun<'a> {
 
         match (&step.run, &step.uses) {
             (Some(script), None) => self.run_script(step, script, scope, ctx, env, timeout),
-            (None, Some(uses)) => self.run_action(step, uses, scope, ctx, env, timeout, deadline),
+            (None, Some(uses)) => self.run_action(step, uses, ctx, env, timeout, deadline),
             _ => bail!("a step must have exactly one of `run` or `uses`"),
         }
     }
@@ -3371,7 +3384,6 @@ impl<'a> JobRun<'a> {
         &mut self,
         step: &Step,
         uses: &str,
-        scope: &mut Scope,
         ctx: &Ctx,
         env: IndexMap<String, String>,
         timeout: Option<Duration>,
@@ -3381,7 +3393,7 @@ impl<'a> JobRun<'a> {
             && !self.tool_cache_locked
             && ActionRef::parse(&expr::interpolate(uses, ctx)?)?.installs_tools();
         if !installs {
-            return self.run_action_unlocked(step, uses, scope, ctx, env, timeout, deadline);
+            return self.run_action_unlocked(step, uses, ctx, env, timeout, deadline);
         }
         let waiting = || {
             self.log
@@ -3398,7 +3410,7 @@ impl<'a> JobRun<'a> {
             }
         };
         self.tool_cache_locked = lock.is_some();
-        let result = self.run_action_unlocked(step, uses, scope, ctx, env, timeout, deadline);
+        let result = self.run_action_unlocked(step, uses, ctx, env, timeout, deadline);
         self.tool_cache_locked = false;
         drop(lock);
         result
@@ -3409,7 +3421,6 @@ impl<'a> JobRun<'a> {
         &mut self,
         step: &Step,
         uses: &str,
-        scope: &mut Scope,
         ctx: &Ctx,
         mut env: IndexMap<String, String>,
         timeout: Option<Duration>,
@@ -3428,14 +3439,12 @@ impl<'a> JobRun<'a> {
             })
             .collect::<Result<_>>()?;
 
-        let pre_only = self.pre_phase;
-        if pre_only
-            && (matches!(aref, ActionRef::Docker(_))
-                || (aref.is_checkout() && self.cfg.skip_checkout))
-        {
+        let pre_phase = self.pre_phase;
+        // `run_pre_phase` lets only remote actions through.
+        if pre_phase && self.cfg.emulates_checkout(&aref) {
             return Ok((true, Map::new()));
         }
-        if aref.is_checkout() && self.cfg.skip_checkout {
+        if self.cfg.emulates_checkout(&aref) {
             return self.checkout(&with).map(|_| (true, Map::new()));
         }
         let dir = match &aref {
@@ -3488,7 +3497,7 @@ impl<'a> JobRun<'a> {
                 None => match &input.default {
                     Some(d) => expr::interpolate(&yaml_scalar_to_string(d), ctx)?,
                     None => {
-                        if !pre_only
+                        if !pre_phase
                             && input
                                 .required
                                 .as_ref()
@@ -3513,7 +3522,7 @@ impl<'a> JobRun<'a> {
                 continue;
             }
             if !inputs.keys().any(|n| n.eq_ignore_ascii_case(k)) {
-                if !pre_only {
+                if !pre_phase {
                     self.log.line(&format!("  ⚠️  unexpected input '{k}'"));
                 }
                 inputs.insert(k.clone(), Value::String(v.clone()));
@@ -3550,10 +3559,8 @@ impl<'a> JobRun<'a> {
                 ]
             };
             let cwd = self.workspace.clone();
-            let failed = scope.failed;
             let pre_if = || {
                 let mut c = ctx.clone();
-                c.failed = failed;
                 c.set("inputs", Value::Object(inputs.clone()));
                 expr::evaluate_if(Some(def.runs.pre_if.as_deref().unwrap_or("always()")), &c)
             };
@@ -3577,7 +3584,7 @@ impl<'a> JobRun<'a> {
                 self.push_post(step, ctx, run, &env, &r.state, &def, &inputs);
             }
             Ok((r.code == 0, r.outputs))
-        } else if using == "composite" && pre_only {
+        } else if using == "composite" && pre_phase {
             Ok((true, Map::new()))
         } else if using == "composite" {
             let mut inner = Scope {
@@ -3597,7 +3604,7 @@ impl<'a> JobRun<'a> {
                 env,
                 composite: true,
             };
-            self.run_steps(&def.runs.steps, &mut inner, deadline)?;
+            self.run_steps(&def.runs.steps, &mut inner, deadline);
             let ictx = self.ctx_for(&inner);
             let mut outputs = Map::new();
             for (k, o) in &def.outputs {
@@ -3698,10 +3705,10 @@ impl<'a> JobRun<'a> {
         cond: impl FnOnce() -> Result<bool>,
         run: Option<impl FnOnce(&mut Self, &IndexMap<String, String>) -> Result<ExecResult>>,
     ) -> Result<Option<(bool, Map<String, Value>)>> {
-        let pre_only = self.pre_phase;
+        let pre_phase = self.pre_phase;
         let pre_key = self.top_step;
         let earlier = pre_key
-            .filter(|_| !pre_only)
+            .filter(|_| !pre_phase)
             .and_then(|k| self.pre_done.remove(&k));
         if let Some(state) = earlier {
             env.extend(state);
@@ -3721,7 +3728,7 @@ impl<'a> JobRun<'a> {
                     state.insert(format!("STATE_{k}"), v.clone());
                 }
             }
-            if pre_only {
+            if pre_phase {
                 if let Some(k) = pre_key {
                     self.pre_done.insert(k, state);
                 }
@@ -3729,7 +3736,7 @@ impl<'a> JobRun<'a> {
             }
             env.extend(state);
         }
-        if pre_only {
+        if pre_phase {
             return Ok(Some((true, Map::new())));
         }
         Ok(None)
@@ -4195,8 +4202,6 @@ impl<'a> JobRun<'a> {
         for (k, v) in [
             ("CI", "true".to_string()),
             ("GITHUB_ACTIONS", "true".into()),
-            ("RUNTHROUGH", "true".into()),
-            ("ACT", "true".into()),
             ("GITHUB_WORKFLOW", s("workflow")),
             ("GITHUB_RUN_ID", s("run_id")),
             ("GITHUB_RUN_NUMBER", s("run_number")),
