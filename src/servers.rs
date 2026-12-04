@@ -575,8 +575,8 @@ fn cache_mode_segment(mode: CacheMode) -> String {
     }
 }
 
-fn cache_handler(shared: Arc<Mutex<CacheStore>>, token: &str, req: Request) -> Response {
-    let Some(after_token) = req.path.strip_prefix(&format!("/{token}/")) else {
+fn cache_handler(shared: Arc<Mutex<CacheStore>>, prefix: &str, req: Request) -> Response {
+    let Some(after_prefix) = req.path.strip_prefix(&format!("/{prefix}/")) else {
         return Response::empty(404);
     };
     // `write`'s empty segment matches every path, so it is what is left.
@@ -584,8 +584,8 @@ fn cache_handler(shared: Arc<Mutex<CacheStore>>, token: &str, req: Request) -> R
         .into_iter()
         .map(|m| (m, cache_mode_segment(m)))
         .filter(|(_, segment)| !segment.is_empty())
-        .find_map(|(m, segment)| Some((m, after_token.strip_prefix(&segment)?)))
-        .unwrap_or((CacheMode::Write, after_token));
+        .find_map(|(m, segment)| Some((m, after_prefix.strip_prefix(&segment)?)))
+        .unwrap_or((CacheMode::Write, after_prefix));
     let Some(rest) = after_mode.strip_prefix("_apis/artifactcache/") else {
         return Response::empty(404);
     };
@@ -623,7 +623,7 @@ fn cache_handler(shared: Arc<Mutex<CacheStore>>, token: &str, req: Request) -> R
                         json!({
                             "cacheKey": key, "scope": "refs/heads/main",
                             "archiveLocation": format!(
-                                "http://{host}/{token}/{}_apis/artifactcache/artifacts/{id}",
+                                "http://{host}/{prefix}/{}_apis/artifactcache/artifacts/{id}",
                                 cache_mode_segment(mode)
                             ),
                         }),
@@ -724,8 +724,8 @@ struct CacheV2 {
 
 /// The cache server: v2 routes, a pointer to `--artifact-server-path` for
 /// artifact calls (`ACTIONS_RESULTS_URL` names this port when the artifact
-/// server is off), and the v1 API under the per-run `token` prefix.
-fn cache_server(v2: &CacheV2, token: &str, req: Request) -> Response {
+/// server is off), and the v1 API under the per-run path `prefix` (`cache_token`).
+fn cache_server(v2: &CacheV2, prefix: &str, req: Request) -> Response {
     let origin = match &v2.external_origin {
         Some(o) => o.clone(),
         None => format!("http://{}", host_header(&req)),
@@ -740,7 +740,7 @@ fn cache_server(v2: &CacheV2, token: &str, req: Request) -> Response {
             "the artifact server is off: run with --artifact-server-path",
         );
     }
-    cache_handler(v2.store.clone(), token, req)
+    cache_handler(v2.store.clone(), prefix, req)
 }
 
 /// Where a chunk upload's body starts, from `Content-Range: bytes start-end/…`;
@@ -1192,7 +1192,7 @@ impl UrlSigner {
 /// so that a failed, repeated or late request never truncates what is there;
 /// `CacheV2::place` renames it into place.
 enum Staged {
-    /// Put Block (`comp=block`): the block, for `blocks/<hex(blockid)>`.
+    /// Put Block (`comp=block`): the block and its ID.
     Block(tempfile::NamedTempFile, String),
     /// Put Blob (no `comp`), or Put Block List (`comp=blocklist`) with the
     /// listed blocks joined in order: the whole upload.
@@ -1203,9 +1203,9 @@ impl Staged {
     /// Rename into place: a block under `blocks`, the whole upload over `staging`.
     fn place(self, blocks: &Path, staging: &Path) -> Result<()> {
         match self {
-            Staged::Block(tmp, name) => {
+            Staged::Block(tmp, id) => {
                 std::fs::create_dir_all(blocks)?;
-                tmp.persist(blocks.join(name))?;
+                tmp.persist(block_file(blocks, &id))?;
             }
             Staged::Blob(tmp) => {
                 tmp.persist(staging)?;
@@ -1230,12 +1230,12 @@ fn stage_block_blob(req: &Request, blocks: &Path, staging: &Path) -> Result<Stag
         Some("block") => {
             let block = req.query.get("blockid").cloned().unwrap_or_default();
             tmp.write_all(&req.body)?;
-            Staged::Block(tmp, hex::encode(block))
+            Staged::Block(tmp, block)
         }
         Some("blocklist") => {
             let ids = block_list(&req.body).context("not a block list")?;
             for id in ids {
-                let mut data = std::fs::File::open(blocks.join(hex::encode(id)))?;
+                let mut data = std::fs::File::open(block_file(blocks, &id))?;
                 std::io::copy(&mut data, tmp.as_file_mut())?;
             }
             Staged::Blob(tmp)
@@ -1246,6 +1246,13 @@ fn stage_block_blob(req: &Request, blocks: &Path, staging: &Path) -> Result<Stag
         }
         Some(comp) => bail!("unsupported comp={comp}"),
     })
+}
+
+/// Where an uploaded block is kept under `blocks`: its ID (any string the
+/// client picks, base64 for the toolkit) hex-encoded, so it is always one safe
+/// file name.
+fn block_file(blocks: &Path, block_id: &str) -> PathBuf {
+    blocks.join(hex::encode(block_id))
 }
 
 /// The block IDs of a Put Block List body, in order:
@@ -1642,7 +1649,7 @@ fn blob(
                     Some("block") => {
                         let block = req.query.get("blockid").cloned().unwrap_or_default();
                         std::fs::create_dir_all(&blocks)?;
-                        std::fs::write(blocks.join(hex::encode(block)), &req.body)?;
+                        std::fs::write(block_file(&blocks, &block), &req.body)?;
                         None
                     }
                     Some("blocklist") => {
@@ -1651,7 +1658,7 @@ fn blob(
                         let mut out = std::fs::File::create(&file)?;
                         let mut size = 0u64;
                         for block in ids {
-                            let mut data = std::fs::File::open(blocks.join(hex::encode(block)))?;
+                            let mut data = std::fs::File::open(block_file(&blocks, &block))?;
                             size += std::io::copy(&mut data, &mut out)?;
                         }
                         let _ = std::fs::remove_dir_all(&blocks);
