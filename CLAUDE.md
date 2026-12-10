@@ -16,7 +16,7 @@ Without network, pass `CARGO_FLAGS=--offline` (dependencies must already be fetc
 ## Tests
 
 - `tests/e2e.rs` runs the binary with `--host --no-cache-server --no-history` against `tests/fixtures/repo` (needs `bash`, `node`, `git`; no Docker) and asserts on stdout, so changing a log line (`<wf> / <job>: <result>`, the closing `🏁`/`❌` line, `***` masking, the markers in `src/markers.rs`) means updating those assertions.
-- New behavior: add a workflow to `tests/fixtures/repo/.github/workflows/` triggered by an event no other fixture uses (each has its own: `deployment`, `release`, `check_run`, …) and assert on its output in `tests/e2e.rs`, or write a one-off workflow with `TempRepo` there.
+- New behavior: add a workflow to `tests/fixtures/repo/.github/workflows/` triggered by an event no other fixture uses (each has its own: `deployment`, `release`, `check_run`, …) and assert on its output in `tests/e2e.rs`, or test a one-off workflow. Helpers there, all through `bin()` (which adds `--no-history`): `runthrough(&args) -> (exit code, stdout)` on the fixture repo with `--host --no-cache-server`; `let repo = TempRepo::new(); repo.workflow("x.yml", yaml); repo.run(&["--host", "--no-cache-server", …])` returns stdout.
 - Tests needing Docker, Apple `container` or local ports are `#[ignore]`d (see `RUNBOOK.md`).
 
 ## Where things are
