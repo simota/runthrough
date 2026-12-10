@@ -30,7 +30,8 @@ esac
 base=$(cat "$DIR/session-base" 2>/dev/null || git rev-parse 'HEAD^{tree}' 2>/dev/null)
 [ "$tree" = "$base" ] && exit 0
 
-read -r s_tree s_result _ <"$DIR/stamp" 2>/dev/null || s_tree=""
+s_tree="" s_result=""
+[ -f "$DIR/stamp" ] && read -r s_tree s_result _ <"$DIR/stamp"
 [ "$s_tree" = "$tree" ] && [ "${s_result:-}" = pass ] && exit 0
 
 blocks=$(grep -c "^$tree\$" "$DIR/gate-blocks" 2>/dev/null)
