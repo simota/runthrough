@@ -1,0 +1,14 @@
+{
+  "env": {
+    "RUST_BACKTRACE": "0",
+    "CARGO_TERM_QUIET": "true"
+  },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/check-gate start" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/check-gate stop", "timeout": 30 }] }
+    ]
+  }
+}
