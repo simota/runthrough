@@ -3977,6 +3977,9 @@ impl<'a> JobRun<'a> {
         self.exec_with(step_env, cwd, timeout, Target::Backend(argv.to_vec()))
     }
 
+    /// `exec`, or a step in its own container: the only place step processes are
+    /// spawned, and the hot path for steps with large logs (measure a change here
+    /// with `scripts/bench_output.py`, RUNBOOK.md Performance).
     fn exec_with(
         &mut self,
         step_env: &IndexMap<String, String>,

@@ -3729,7 +3729,7 @@ mod tests {
         };
         let get = |e: &HashMap<String, String>, k: &str| e.get(k).cloned();
         let s = |v: &str| Some(v.to_string());
-        // As today, the caller's ACTIONS_RUNTIME_URL wins over the artifact port.
+        // The caller's ACTIONS_RUNTIME_URL wins over the artifact port.
         let runtime_url = std::env::var("ACTIONS_RUNTIME_URL")
             .ok()
             .filter(|v| !v.is_empty())
@@ -3845,7 +3845,7 @@ mod tests {
             (r.status, r.body)
         };
         assert_eq!(status, 200);
-        // Without the cache server, a CacheService call gets what it got before.
+        // Without the cache server, the artifact port answers a CacheService call 404.
         let without = |req| artifact_handler(store.clone(), None, req);
         let r = without(Request {
             method: "POST".into(),
@@ -3910,7 +3910,7 @@ mod tests {
 
     /// The Azure Go SDK resumes a read with `x-ms-range: bytes=<offset>-`;
     /// `Range` works the same, `x-ms-range` wins, and no range (the toolkit)
-    /// is the whole blob as before.
+    /// is the whole blob.
     #[test]
     fn cache_v2_downloads_serve_byte_ranges() {
         let dir = tempfile::tempdir().unwrap();
