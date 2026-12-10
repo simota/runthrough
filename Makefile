@@ -1,5 +1,5 @@
 CARGO ?= cargo
-# e.g. `make check CARGO_FLAGS=--offline` when dependencies are already fetched
+# extra cargo flags, e.g. --offline (make check goes offline by itself once dependencies are fetched)
 CARGO_FLAGS ?=
 # e.g. `make ci CI_FLAGS="--engine container -P ubuntu-latest=rust:1"`
 CI_FLAGS ?= --host
@@ -32,7 +32,8 @@ fmt: ## Format the code
 typecheck: ## Type-check all targets without building
 	$(CARGO) check $(CARGO_FLAGS) --all-targets
 
-check: typecheck lint test ## Run typecheck, lint and test
+check: ## Run typecheck, lint and every test; prints a summary, full log in target/check/last.log
+	CARGO="$(CARGO)" CARGO_FLAGS="$(CARGO_FLAGS)" scripts/check
 
 ci: ## Run this repo's own .github/workflows with runthrough (CI_FLAGS, default --host)
 	$(CARGO) run $(CARGO_FLAGS) -- $(CI_FLAGS)

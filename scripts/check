@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# `make check`: typecheck, fmt --check, clippy -D warnings and every test, with
+# a short summary on stdout (what failed and why), the full output in
+# target/check/last.log, and the result stamped against the working tree's
+# content so a later edit makes it stale (scripts/check-gate reads the stamp).
+# Exit status: 0 all passed, 1 a stage failed.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+CARGO=${CARGO:-cargo}
+read -r -a FLAGS <<<"${CARGO_FLAGS:-}"
+DIR=target/check
+LOG=$DIR/last.log
+mkdir -p "$DIR"
+: >"$LOG"
+export RUST_BACKTRACE=0 CARGO_TERM_COLOR=never CARGO_TERM_PROGRESS_WHEN=never
+
+tree=$(scripts/tree-hash)
+start=$(date +%s)
+failed=""
+
+# Offline when the dependencies are already here; fetch them otherwise.
+if ! "$CARGO" fetch --locked --offline >/dev/null 2>&1; then
+    echo "fetching dependencies (cargo fetch)"
+    if ! "$CARGO" fetch --locked >>"$LOG" 2>&1; then
+        echo "FAIL fetch: cargo could not fetch the dependencies (no network?); see $LOG"
+        printf '%s fail fetch %s\n' "$tree" "$(date +%s)" >"$DIR/stamp"
+        exit 1
+    fi
+fi
+FLAGS+=(--offline)
+
+# run <stage> <command...>: append to the log, keep this stage's output apart.
+run() {
+    local stage=$1
+    shift
+    echo "\$ $*" >>"$LOG"
+    "$@" >"$DIR/$stage.out" 2>&1
+    local status=$?
+    cat "$DIR/$stage.out" >>"$LOG"
+    return $status
+}
+
+# Compiler diagnostics: each error or warning with its location, at most 40 lines.
+diagnostics() {
+    grep -E -A3 '^(error|warning)(\[|:)' "$1" | grep -vE '^\s*\|?\s*$' | head -40
+}
+
+if run typecheck "$CARGO" check "${FLAGS[@]}" --all-targets; then
+    echo "ok   typecheck"
+else
+    failed+=" typecheck"
+    echo "FAIL typecheck:"
+    diagnostics "$DIR/typecheck.out"
+fi
+
+if [ -z "$failed" ]; then
+    if run fmt "$CARGO" fmt --check; then
+        echo "ok   fmt"
+    else
+        failed+=" fmt"
+        echo "FAIL fmt (run \`cargo fmt\`); unformatted files:"
+        grep -E '^Diff in ' "$DIR/fmt.out" | sed -E "s|^Diff in ($PWD/)?|  |; s|:\$||" | sort -u | head -20
+    fi
+
+    if run clippy "$CARGO" clippy "${FLAGS[@]}" --all-targets -- -D warnings; then
+        echo "ok   clippy"
+    else
+        failed+=" clippy"
+        echo "FAIL clippy:"
+        diagnostics "$DIR/clippy.out"
+    fi
+
+    if run test "$CARGO" test "${FLAGS[@]}" --no-fail-fast; then
+        result=ok
+    else
+        result=FAIL
+        failed+=" test"
+    fi
+    # Totals over every test binary.
+    totals=$(grep -E '^test result:' "$DIR/test.out" | awk '{p+=$4; f+=$6; i+=$8} END {printf "%d passed, %d failed, %d ignored", p, f, i}')
+    printf '%-4s test: %s\n' "$result" "$totals"
+    if [ "$result" = FAIL ]; then
+        # Each failing test's own output, cut to 25 lines.
+        awk '
+            /^---- .* stdout ----$/ { name = $2; n = 0; print "  --- " name; inblock = 1; next }
+            /^failures:$/ || /^test result:/ { inblock = 0 }
+            inblock && n < 25 && NF { print "    " $0; n++ }
+            inblock && n == 25 { print "    … (cut; full output in target/check/last.log)"; n++ }
+        ' "$DIR/test.out" | head -150
+        # A build or harness error leaves no test result.
+        if ! grep -q '^---- ' "$DIR/test.out"; then
+            diagnostics "$DIR/test.out"
+            tail -5 "$DIR/test.out"
+        fi
+    fi
+fi
+
+elapsed=$(($(date +%s) - start))
+if [ -z "$failed" ]; then
+    printf '%s pass - %s\n' "$tree" "$(date +%s)" >"$DIR/stamp"
+    echo "PASS make check (${elapsed}s, tree ${tree:0:12}); full log: $LOG"
+    exit 0
+fi
+printf '%s fail%s %s\n' "$tree" "${failed// /,}" "$(date +%s)" >"$DIR/stamp"
+echo "FAILED:$failed (${elapsed}s, tree ${tree:0:12}); full log: $LOG"
+[[ $failed == *typecheck* ]] && echo "(fmt, clippy and test did not run)"
+exit 1
