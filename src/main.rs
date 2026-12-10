@@ -1,3 +1,8 @@
+//! The CLI: parses arguments (`Cli`, its `///` comments are the `--help` text),
+//! finds the workflows and filters them by event, merges `.actrc`, `.secrets`,
+//! `.vars`, `.env` and `.input` with the flags, and hands a `runner::Config` to
+//! the runner. `-l`, `-n`, `--validate` and the `info` modes exit early.
+
 mod actions;
 mod backend;
 mod commands;
