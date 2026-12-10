@@ -23,7 +23,7 @@ failed=""
 if ! "$CARGO" fetch --locked --offline >/dev/null 2>&1; then
     echo "fetching dependencies (cargo fetch)"
     if ! "$CARGO" fetch --locked >>"$LOG" 2>&1; then
-        echo "FAIL fetch: cargo could not fetch the dependencies (no network?); see $LOG"
+        echo "FAILED fetch: cargo could not fetch the dependencies (no network?); see $LOG"
         printf '%s fail fetch %s\n' "$tree" "$(date +%s)" >"$DIR/stamp"
         exit 1
     fi
@@ -50,7 +50,7 @@ if run typecheck "$CARGO" check "${FLAGS[@]}" --all-targets; then
     echo "ok   typecheck"
 else
     failed+=" typecheck"
-    echo "FAIL typecheck:"
+    echo "FAILED typecheck:"
     diagnostics "$DIR/typecheck.out"
 fi
 
@@ -59,7 +59,7 @@ if [ -z "$failed" ]; then
         echo "ok   fmt"
     else
         failed+=" fmt"
-        echo "FAIL fmt (run \`cargo fmt\`); unformatted files:"
+        echo "FAILED fmt (run \`cargo fmt\`); unformatted files:"
         grep -E '^Diff in ' "$DIR/fmt.out" | sed -E "s|^Diff in ($PWD/)?|  |; s|:\$||" | sort -u | head -20
     fi
 
@@ -67,20 +67,21 @@ if [ -z "$failed" ]; then
         echo "ok   clippy"
     else
         failed+=" clippy"
-        echo "FAIL clippy:"
+        echo "FAILED clippy:"
         diagnostics "$DIR/clippy.out"
     fi
 
     if run test "$CARGO" test "${FLAGS[@]}" --no-fail-fast; then
         result=ok
     else
-        result=FAIL
+        result=FAILED
         failed+=" test"
     fi
-    # Totals over every test binary.
-    totals=$(grep -E '^test result:' "$DIR/test.out" | awk '{p+=$4; f+=$6; i+=$8} END {printf "%d passed, %d failed, %d ignored", p, f, i}')
-    printf '%-4s test: %s\n' "$result" "$totals"
-    if [ "$result" = FAIL ]; then
+    # Totals over every test binary, in cargo's own words so a grep for
+    # `test result` or `FAILED` finds them.
+    totals=$(grep -E '^test result:' "$DIR/test.out" | awk '{p+=$4; f+=$6; i+=$8} END {printf "%d passed; %d failed; %d ignored", p, f, i}')
+    echo "test result: $result. $totals (all test targets)"
+    if [ "$result" = FAILED ]; then
         # Each failing test's own output, cut to 25 lines.
         awk '
             /^---- .* stdout ----$/ { name = $2; n = 0; print "  --- " name; inblock = 1; next }
