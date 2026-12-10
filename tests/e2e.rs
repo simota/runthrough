@@ -2,13 +2,40 @@
 //! Tests marked `#[ignore]` need local port binding or a container engine; run them
 //! with `cargo test -- --ignored` outside a sandbox.
 
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::LazyLock;
 
-const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/repo");
+/// Paths baked in at compile time go stale when the checkout is moved without a
+/// rebuild, so the ones cargo also passes at run time (or can be derived) win.
+static ROOT: LazyLock<String> = LazyLock::new(|| {
+    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into())
+});
+static FIXTURE: LazyLock<String> = LazyLock::new(|| format!("{}/tests/fixtures/repo", *ROOT));
+static EXE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let baked = PathBuf::from(env!("CARGO_BIN_EXE_runthrough"));
+    if baked.exists() {
+        return baked;
+    }
+    // target/<profile>/deps/e2e-<hash> → target/<profile>/runthrough
+    let exe = std::env::current_exe().unwrap();
+    let found = exe
+        .parent()
+        .and_then(|d| d.parent())
+        .unwrap()
+        .join(baked.file_name().unwrap());
+    assert!(
+        found.exists(),
+        "runthrough binary not found at {} or {}",
+        baked.display(),
+        found.display()
+    );
+    found
+});
 
 /// The binary, kept out of the user's run history (`history_records_masked_runs` checks it).
 fn bin() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_runthrough"));
+    let mut c = Command::new(&*EXE);
     c.arg("--no-history");
     c
 }
@@ -53,7 +80,7 @@ impl TempRepo {
 
 fn runthrough_full(args: &[&str]) -> (i32, String, String) {
     let out = bin()
-        .args(["-C", FIXTURE, "--host", "--no-cache-server"])
+        .args(["-C", FIXTURE.as_str(), "--host", "--no-cache-server"])
         .args(args)
         .output()
         .expect("run runthrough");
@@ -103,8 +130,14 @@ fn list_and_dryrun_print_stages() {
 fn history_records_masked_runs() {
     let cache = tempfile::tempdir().unwrap();
     let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_runthrough"))
-            .args(["-C", FIXTURE, "--host", "--no-cache-server", "push"])
+        Command::new(&*EXE)
+            .args([
+                "-C",
+                FIXTURE.as_str(),
+                "--host",
+                "--no-cache-server",
+                "push",
+            ])
             .args([
                 "-s",
                 "TOKEN=supersecret",
@@ -357,7 +390,7 @@ fn validate_and_strict() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("✅") && out.contains("caller.yml"), "{out}");
 
-    let bad = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/strict/bad.yml");
+    let bad = &format!("{}/tests/fixtures/strict/bad.yml", *ROOT);
     let (code, _, err) = runthrough_full(&["--validate", "--strict", "-W", bad]);
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("jobs.x: unknown key 'stesp'"), "{err}");
@@ -396,7 +429,13 @@ fn cache_and_artifact_servers_roundtrip() {
     let cache = dir.path().join("cache");
     let art = dir.path().join("art");
     let out = bin()
-        .args(["-C", FIXTURE, "--host", "check_run", "--cache-server-path"])
+        .args([
+            "-C",
+            FIXTURE.as_str(),
+            "--host",
+            "check_run",
+            "--cache-server-path",
+        ])
         .arg(&cache)
         .arg("--artifact-server-path")
         .arg(&art)
@@ -507,7 +546,7 @@ fn containers_with(engine: &str, env: &[(&str, &str)]) {
     let mut cmd = bin();
     cmd.envs(env.iter().copied());
     let cache = tempfile::tempdir().unwrap();
-    cmd.args(["-C", FIXTURE, "deployment", "--engine", engine])
+    cmd.args(["-C", FIXTURE.as_str(), "deployment", "--engine", engine])
         .args(["-P", "ubuntu-latest=debian:12-slim", "--cache-server-path"])
         .arg(cache.path());
     if engine == "container" {
@@ -553,7 +592,7 @@ fn github_instance_and_remote_name_shape_the_github_context() {
     let out = bin()
         .args([
             "-C",
-            FIXTURE,
+            FIXTURE.as_str(),
             "--host",
             "--no-cache-server",
             "workflow_dispatch",
@@ -758,11 +797,11 @@ fn simulated_token_job_gets_a_placeholder_token_only_when_none_is_given() {
 
 #[test]
 fn event_inputs_env_act_and_values_from_the_environment() {
-    let event = format!("{FIXTURE}/dispatch-event.json");
+    let event = format!("{}/dispatch-event.json", *FIXTURE);
     let out = bin()
         .args([
             "-C",
-            FIXTURE,
+            FIXTURE.as_str(),
             "--host",
             "--no-cache-server",
             "workflow_dispatch",
@@ -799,7 +838,13 @@ fn actrc_supplies_default_arguments() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join(".actrc"), "--matrix n:3\n-j test\n").unwrap();
     let out = bin()
-        .args(["-C", FIXTURE, "--host", "--no-cache-server", "push"])
+        .args([
+            "-C",
+            FIXTURE.as_str(),
+            "--host",
+            "--no-cache-server",
+            "push",
+        ])
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join("xdg"))
         .output()
@@ -843,7 +888,13 @@ fn schema_errors_fail_without_strict_and_pull_flags_parse() {
 fn real_upload_and_download_artifact_v3_and_v4() {
     let dir = tempfile::tempdir().unwrap();
     let out = bin()
-        .args(["-C", FIXTURE, "--host", "--no-cache-server", "page_build"])
+        .args([
+            "-C",
+            FIXTURE.as_str(),
+            "--host",
+            "--no-cache-server",
+            "page_build",
+        ])
         .arg("--artifact-server-path")
         .arg(dir.path().join("art"))
         .args(["--artifact-server-port", "0", "--action-cache-dir"])
@@ -862,7 +913,7 @@ fn real_upload_and_download_artifact_v3_and_v4() {
 fn real_actions_cache_v4_saves_and_restores_through_v2() {
     let dir = tempfile::tempdir().unwrap();
     let out = bin()
-        .args(["-C", FIXTURE, "--host", "registry_package"])
+        .args(["-C", FIXTURE.as_str(), "--host", "registry_package"])
         .arg("--cache-server-path")
         .arg(dir.path())
         // Only what runthrough injects may decide the cache API version.
@@ -935,11 +986,11 @@ fn containers_on_docker_in_copy_mode() {
 
 #[test]
 fn context_from_event_runner_env_and_workflow_commands() {
-    let event = format!("{FIXTURE}/dispatch-ref.json");
+    let event = format!("{}/dispatch-ref.json", *FIXTURE);
     let out = bin()
         .args([
             "-C",
-            FIXTURE,
+            FIXTURE.as_str(),
             "--host",
             "--no-cache-server",
             "workflow_dispatch",
@@ -969,7 +1020,7 @@ fn runs_on_group_and_persistent_tool_cache() {
     let cache = tempfile::tempdir().unwrap();
     let run = || {
         let out = bin()
-            .args(["-C", FIXTURE, "--no-cache-server", "watch"])
+            .args(["-C", FIXTURE.as_str(), "--no-cache-server", "watch"])
             .args(["-P", "my-runners=-self-hosted"])
             .env("XDG_CACHE_HOME", cache.path())
             .output()
@@ -1542,7 +1593,7 @@ fn event_filters_select_workflows() {
 fn background_steps_in_a_container() {
     let _serial = CONTAINER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let out = bin()
-        .args(["-C", FIXTURE, "discussion", "--no-cache-server"])
+        .args(["-C", FIXTURE.as_str(), "discussion", "--no-cache-server"])
         .args(["-P", "ubuntu-latest=debian:12-slim"])
         .output()
         .unwrap();
@@ -1608,7 +1659,7 @@ fn continue_on_error_keeps_a_skipped_job_skipped() {
     let out = bin()
         .args([
             "-C",
-            FIXTURE,
+            FIXTURE.as_str(),
             "--no-cache-server",
             "-P",
             "ubuntu-latest=-self-hosted",
