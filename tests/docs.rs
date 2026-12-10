@@ -84,7 +84,10 @@ fn stale_references(root: &Path, doc: &str, sources: &str) -> Vec<String> {
 
 #[test]
 fn docs_reference_what_exists() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // At run time, so a checkout moved with its target dir still checks itself.
+    let root =
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    let root = Path::new(&root);
     let sources = sources(root);
     let stale: Vec<String> = DOCS
         .iter()

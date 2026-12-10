@@ -19,16 +19,23 @@ tree=$(scripts/tree-hash)
 start=$(date +%s)
 failed=""
 
-# Offline when the dependencies are already here; fetch them otherwise.
+# Offline when the dependencies are already here; fetch them otherwise,
+# unless the caller asked for --offline.
+offline=""
+[[ " ${FLAGS[*]} " == *" --offline "* ]] && offline=--offline
 if ! "$CARGO" fetch --locked --offline >/dev/null 2>&1; then
-    echo "fetching dependencies (cargo fetch)"
-    if ! "$CARGO" fetch --locked >>"$LOG" 2>&1; then
-        echo "FAILED fetch: cargo could not fetch the dependencies (no network?); see $LOG"
+    [ -n "$offline" ] || echo "fetching dependencies (cargo fetch)"
+    if [ -n "$offline" ] || ! "$CARGO" fetch --locked >>"$LOG" 2>&1; then
+        if [ -n "$offline" ]; then
+            echo "FAILED fetch: dependencies are missing and CARGO_FLAGS has --offline; run once without it"
+        else
+            echo "FAILED fetch: cargo could not fetch the dependencies (no network?); see $LOG"
+        fi
         printf '%s fail fetch %s\n' "$tree" "$(date +%s)" >"$DIR/stamp"
         exit 1
     fi
 fi
-[[ " ${FLAGS[*]} " == *" --offline "* ]] || FLAGS+=(--offline)
+[ -n "$offline" ] || FLAGS+=(--offline)
 
 # run <stage> <command...>: append to the log, keep this stage's output apart.
 run() {
