@@ -95,8 +95,8 @@ Job containers get no engine socket unless asked: `--daemon-socket-job <job>` mo
 ## Development
 
 ```sh
-make check CARGO_FLAGS=--offline   # typecheck + fmt --check + clippy -D warnings + tests
-make ci CARGO_FLAGS=--offline      # run this repo's own CI workflow with runthrough --host
+make check   # typecheck + fmt --check + clippy -D warnings + tests
+make ci      # run this repo's own CI workflow with runthrough --host
 ```
 
 Tests that need Docker, Apple `container` or local ports are `#[ignore]`d; see [RUNBOOK.md](RUNBOOK.md#tests-and-act-parity) for running them and act's test suite.

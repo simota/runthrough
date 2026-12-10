@@ -56,11 +56,11 @@ Exit codes: `0` every job succeeded or was skipped, `1` a job failed, `2` an int
 Checks for a change to runthrough, run from the repository root:
 
 ```sh
-make check CARGO_FLAGS=--offline   # typecheck + fmt --check + clippy -D warnings + unit and e2e tests
-make ci CARGO_FLAGS=--offline      # dogfood: .github/workflows/build.yml through runthrough --host
+make check   # typecheck + fmt --check + clippy -D warnings + unit and e2e tests
+make ci      # dogfood: .github/workflows/build.yml through runthrough --host
 ```
 
-`tests/e2e.rs` runs the built binary against `tests/fixtures/repo` with `--host` (needs `bash`, `node`, `git`). If it fails with `run runthrough: ... NotFound` after the repository was moved, `touch tests/e2e.rs` to rebuild the test binary.
+Add `CARGO_FLAGS=--offline` to either without network, once the dependencies are fetched. `tests/e2e.rs` runs the built binary against `tests/fixtures/repo` with `--host` (needs `bash`, `node`, `git`).
 
 Tests that need Docker, Apple `container` or local port binding are `#[ignore]`d. Run them outside a sandbox, with `debian:12-slim` and `pgvector/pgvector:pg16` pulled:
 
