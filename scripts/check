@@ -28,7 +28,7 @@ if ! "$CARGO" fetch --locked --offline >/dev/null 2>&1; then
         exit 1
     fi
 fi
-FLAGS+=(--offline)
+[[ " ${FLAGS[*]} " == *" --offline "* ]] || FLAGS+=(--offline)
 
 # run <stage> <command...>: append to the log, keep this stage's output apart.
 run() {
