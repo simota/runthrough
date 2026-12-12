@@ -314,7 +314,7 @@ enum Kind {
     Str,
     Map,
     Seq,
-    /// A string or a list of strings (`needs`, `runs-on` labels).
+    /// A string or a list of strings (`needs`, a step's `wait`).
     StrOrSeq,
     /// A scalar (string, number, bool), e.g. `if` or `timeout-minutes`.
     Scalar,

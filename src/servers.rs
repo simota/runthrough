@@ -295,7 +295,8 @@ struct CacheEntry {
     complete: bool,
     /// Reservation time, in ms since the epoch.
     created: u64,
-    /// Last restore or upload, in ms since the epoch; drives garbage collection.
+    /// Last reservation, upload or restore, in ms since the epoch; drives
+    /// garbage collection.
     /// 0 in index files written before it was recorded.
     #[serde(default)]
     used: u64,
@@ -1320,7 +1321,6 @@ impl ArtifactStore {
 }
 
 fn rfc3339_now() -> String {
-    // Seconds since the epoch rendered as a UTC timestamp.
     let secs = (now() / 1000) as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -1357,7 +1357,6 @@ fn artifact_v3(dir: &Path, host: &str, req: &Request) -> Response {
     let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
     let run_dir = |run: &str| safe_rel(run).map(|r| root.join(r));
     match (req.method.as_str(), parts.as_slice()) {
-        // _apis/pipelines/workflows/{run}/artifacts
         ("POST", ["_apis", "pipelines", "workflows", run, "artifacts"]) => {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let name = body["Name"].as_str().unwrap_or_default();
@@ -1700,7 +1699,6 @@ fn blob(
     }
 }
 
-/// A Twirp error response.
 fn twirp_error(status: u16, code: &str, msg: &str) -> Response {
     Response::json(status, json!({"code": code, "msg": msg}))
 }
