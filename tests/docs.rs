@@ -130,3 +130,18 @@ fn the_checker_flags_stale_references() {
         ]
     );
 }
+
+/// CLAUDE.md sends readers to each module's `//!` summary.
+#[test]
+fn every_source_file_starts_with_a_module_summary() {
+    let root =
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    let missing: Vec<String> = std::fs::read_dir(Path::new(&root).join("src"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .filter(|p| !read(p).starts_with("//!"))
+        .map(|p| p.display().to_string())
+        .collect();
+    assert!(missing.is_empty(), "no `//!` summary: {missing:?}");
+}
