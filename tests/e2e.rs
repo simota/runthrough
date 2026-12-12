@@ -1872,3 +1872,93 @@ fn nothing_triggered_names_other_events() {
         "{out}"
     );
 }
+
+/// Step env precedence, lowest first: workflow → job → CLI `--env` → a
+/// `GITHUB_ENV` write → the step's own `env:`.
+#[test]
+fn step_env_precedence() {
+    let repo = TempRepo::new();
+    repo.workflow(
+        "env.yml",
+        r#"on: push
+env:
+  W: workflow
+  J: workflow
+  C: workflow
+  G: workflow
+  S: workflow
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    env:
+      J: job
+      C: job
+      G: job
+      S: job
+    steps:
+      - run: |
+          echo "G=github-env" >> "$GITHUB_ENV"
+          echo "S=github-env" >> "$GITHUB_ENV"
+      - run: echo "env W=$W J=$J C=$C G=$G S=$S"
+        env:
+          S: step
+"#,
+    );
+    let out = repo.run(&[
+        "--host",
+        "--no-cache-server",
+        "--env",
+        "C=cli",
+        "--env",
+        "G=cli",
+        "--env",
+        "S=cli",
+    ]);
+    assert!(
+        out.contains("| env W=workflow J=job C=cli G=github-env S=step"),
+        "{out}"
+    );
+}
+
+/// Tests pick fixture workflows by event, so a new fixture needs an event no
+/// other fixture uses (called and manually dispatched ones excepted).
+#[test]
+fn fixture_workflows_have_their_own_events() {
+    let mut seen: std::collections::BTreeMap<String, String> = Default::default();
+    let dir = std::path::Path::new(&*FIXTURE).join(".github/workflows");
+    let mut clashes = vec![];
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let on = &yaml["on"];
+        let events: Vec<String> = match on {
+            serde_yaml::Value::String(e) => vec![e.clone()],
+            serde_yaml::Value::Sequence(s) => s
+                .iter()
+                .filter_map(|e| e.as_str().map(String::from))
+                .collect(),
+            serde_yaml::Value::Mapping(m) => m
+                .keys()
+                .filter_map(|e| e.as_str().map(String::from))
+                .collect(),
+            _ => vec![],
+        };
+        for e in events {
+            if ["workflow_call", "workflow_dispatch"].contains(&e.as_str()) {
+                continue;
+            }
+            if let Some(other) = seen.insert(e.clone(), name.clone()) {
+                clashes.push(format!("{name} and {other} both run on `{e}`"));
+            }
+        }
+    }
+    assert!(
+        clashes.is_empty(),
+        "give the new fixture an event no other fixture uses: {clashes:?}"
+    );
+}
