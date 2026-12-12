@@ -29,7 +29,10 @@ struct Repo(tempfile::TempDir);
 impl Repo {
     fn new() -> Repo {
         let repo = Repo(tempfile::tempdir().unwrap());
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // At run time, so a checkout moved with its target dir tests its own scripts.
+        let root = std::env::var("CARGO_MANIFEST_DIR")
+            .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+        let root = Path::new(&root);
         std::fs::create_dir_all(repo.path().join("scripts")).unwrap();
         for s in ["check", "check-gate", "tree-hash"] {
             std::fs::copy(
