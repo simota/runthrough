@@ -5,7 +5,7 @@
 ## Commands
 
 ```sh
-make check                         # typecheck, fmt --check, clippy -D warnings, unit + e2e tests: run before calling work done
+make check                         # fmt, typecheck, clippy -D warnings, unit + e2e tests: run before calling work done
 cargo test expr::                  # one module's unit tests
 cargo test --test e2e <name>       # one e2e test
 cargo run -- -C tests/fixtures/repo --host -n   # try the CLI on the fixture repo
@@ -21,7 +21,7 @@ Without network, pass `CARGO_FLAGS=--offline` (dependencies must already be fetc
 
 ## Where things are
 
-Each `src/*.rs` starts with a `//!` summary. Pipeline: `main.rs` (clap `Cli`, whose `///` comments are the `--help` and man page text; flag names follow act, `docs/act-parity.md`) → `workflow.rs` (validate and load YAML; values that may hold `${{ }}` stay `serde_yaml::Value` until evaluated) → `filters.rs` (`on.<event>` filters) → `planner.rs` (stages by `needs`, matrix) → `runner.rs`.
+Each `src/*.rs` starts with a `//!` summary. Pipeline: `main.rs` (clap `Cli`, whose `///` comments are the `--help` and man page text; flag names follow act's) → `workflow.rs` (validate and load YAML; values that may hold `${{ }}` stay `serde_yaml::Value` until evaluated) → `filters.rs` (`on.<event>` filters) → `planner.rs` (stages by `needs`, matrix) → `runner.rs`.
 
 - `runner.rs`: `run_workflow` → `run_jobs` (a stage's jobs on threads) → `run_job_matrix` → `run_job`, or `run_reusable` for `jobs.<id>.uses`. `JobRun` is one job (backend, env, scratch root); `JobRun::exec_with` is the only place step processes are spawned (env files, workflow commands, masking). Every output line goes through `Logger::line`, which masks it.
 - Step env precedence: runner → workflow → job → CLI `--env` → `GITHUB_ENV` additions → step `env:`.

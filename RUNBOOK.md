@@ -49,14 +49,12 @@ With `--engine container`, use `container list --all` and `container delete --fo
 | Need to inspect a failed job's files | Rerun with `--keep` (scratch dir kept) and `-v` (debug messages, skipped steps, commands) |
 | Something else | `runthrough --bug-report` prints the version, OS, engines, `git`/`node` versions and cache directory for an issue |
 
-Exit codes: `0` every job succeeded or was skipped, `1` a job failed, `2` an internal error.
-
 ## Tests and act parity
 
 Checks for a change to runthrough, run from the repository root:
 
 ```sh
-make check   # typecheck + fmt --check + clippy -D warnings + unit and e2e tests
+make check   # fmt + typecheck + clippy -D warnings + unit and e2e tests
 make ci      # dogfood: .github/workflows/build.yml through runthrough --host
 ```
 
@@ -88,7 +86,7 @@ git stash && cargo build --release && cp target/release/runthrough /tmp/rt-old &
 python3 -I scripts/bench_output.py -r 7 -n 500000 /tmp/rt-old /tmp/rt-new
 ```
 
-Last result (4 vCPU Linux VM, stdout read through a pipe, median of 7, 500,000 lines): one job 9.96 s → 0.37 s, `--no-history` 6.54 s → 0.22 s, four parallel jobs 10.15 s → 0.31 s, 20 secrets 10.55 s → 0.32 s; max RSS 15 MB before and after. Compare medians from the same machine only; single runs vary by up to 30%.
+Compare medians from the same machine only; single runs vary by up to 30%.
 
 ## Releasing
 

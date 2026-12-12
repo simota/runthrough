@@ -1128,7 +1128,6 @@ fn start_history(
             "platforms": given.platforms,
         }),
     );
-    // History is a convenience: a run goes on without it.
     history::Recorder::start(base, meta)
         .inspect_err(|e| eprintln!("⚠️  run history disabled: {e:#}"))
         .ok()
