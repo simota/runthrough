@@ -1,4 +1,8 @@
-//! Workflow execution: stages of jobs, matrix fan-out, and step execution.
+//! Workflow execution: `run_workflow` → `run_jobs` (a stage's jobs on threads) →
+//! `run_job_matrix` → `run_job`, or `run_reusable` for `jobs.<id>.uses`. `JobRun`
+//! is one job (backend, env, scratch root); `JobRun::exec_with` is the only place
+//! step processes are spawned, and every output line goes through `Logger::line`,
+//! which masks it.
 
 use crate::actions::{self, ActionDef, ActionRef, GithubHost};
 use crate::backend::{self, split_args, Backend, ContainerSpec, Engine};
@@ -4008,6 +4012,8 @@ impl<'a> JobRun<'a> {
                 .with_context(|| format!("creating working directory {}", cwd.display()))?,
         }
 
+        // Lowest first: runner; workflow, job, CLI `--env` and `GITHUB_ENV`
+        // additions (all in `self.env`); the step's `env:` (`step_env_precedence`).
         let mut env = self.runner_env();
         env.extend(self.env.clone());
         env.extend(step_env.clone());

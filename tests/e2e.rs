@@ -1,4 +1,6 @@
-//! Runs the fixture repository's workflows on the host (requires `bash`, `node` and `git`).
+//! Runs the fixture repository's workflows on the host (requires `bash`, `node` and `git`)
+//! and asserts on stdout. New behaviour gets a fixture workflow on an event of its own
+//! (`fixture_workflows_have_their_own_events`) or a `TempRepo` workflow.
 //! Tests marked `#[ignore]` need local port binding or a container engine; run them
 //! with `cargo test -- --ignored` outside a sandbox.
 
