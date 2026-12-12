@@ -2,10 +2,11 @@
 # Claude Code hooks (.claude/settings.json) that tie "done" to a passing
 # `make check` on the files as they are:
 #   check-gate start  (SessionStart) records the tree the session began with;
-#   check-gate stop   (Stop) blocks ending a turn that changed files unless
-#                     scripts/check stamped a pass on exactly this content.
-# A stop is blocked at most twice per tree (once if the check already failed on
-# it), so a check that cannot pass here ends in a reported failure, not a loop.
+#   check-gate stop   (Stop) lets a turn that changed files end only when
+#                     scripts/check passed on exactly this content, running it
+#                     first if it has not, and otherwise blocks with its summary.
+# A failure blocks once per tree and four times per session, so a check that
+# cannot pass here ends in a reported failure, not a loop.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 DIR=target/check
@@ -34,22 +35,23 @@ s_tree="" s_result=""
 [ -f "$DIR/stamp" ] && read -r s_tree s_result _ <"$DIR/stamp"
 [ "$s_tree" = "$tree" ] && [ "${s_result:-}" = pass ] && exit 0
 
-# Unverified files: ask up to twice. A check that already failed on exactly
-# these files: say so once; repeating it would not change the result.
-limit=2
-[ "$s_tree" = "$tree" ] && limit=1
+if [ "$s_tree" != "$tree" ]; then
+    scripts/check >/dev/null 2>&1
+    tree=$(scripts/tree-hash 2>/dev/null) || exit 0 # the check may reformat
+    s_tree="" s_result=""
+    [ -f "$DIR/stamp" ] && read -r s_tree s_result _ <"$DIR/stamp"
+    [ "$s_tree" = "$tree" ] && [ "${s_result:-}" = pass ] && exit 0
+fi
+
 blocks=$(grep -c "^$tree\$" "$DIR/gate-blocks" 2>/dev/null)
-[ "${blocks:-0}" -ge "$limit" ] && exit 0
+total=$(cat "$DIR/gate-blocks" 2>/dev/null | wc -l)
+[ "${blocks:-0}" -ge 1 ] || [ "${total:-0}" -ge 4 ] && exit 0
 echo "$tree" >>"$DIR/gate-blocks"
 
-if [ "$s_tree" = "$tree" ]; then
-    reason="make check failed on the files as they are now (${s_result#fail,}). Fix what this change broke; do not weaken, skip or loosen existing tests to get a pass. If a failure is not caused by this change or cannot be fixed here, say in your answer which check fails and why instead of calling the work done."
-else
-    if [ -n "$s_tree" ]; then
-        last="its last result (${s_result:-}) was for other file contents"
-    else
-        last="it has not run in this checkout"
-    fi
-    reason="Files changed in this session and make check has not run on them as they are now: $last. Run make check before calling the work done; if it fails, fix what this change broke (never by weakening existing tests) or report the failure."
-fi
+summary=$(grep -vE '^ok   ' "$DIR/summary" 2>/dev/null | head -60)
+reason="make check failed on the files as they are now:
+${summary:-(${s_result#fail,}; see target/check/last.log)}
+Fix what this change broke; do not weaken, skip or loosen existing tests to get a pass. If a failure is not caused by this change or cannot be fixed here, say in your answer which check fails and why instead of calling the work done."
+# JSON string: escape backslashes, quotes, tabs and newlines.
+reason=$(printf '%s' "$reason" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' | awk 'BEGIN{ORS="\\n"} {print}')
 printf '{"decision":"block","reason":"%s"}\n' "$reason"
