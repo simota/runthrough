@@ -1,4 +1,5 @@
-//! Workflow file model (`.github/workflows/*.yml`).
+//! Workflow file model (`.github/workflows/*.yml`): validated on load; values that
+//! may hold `${{ }}` stay `serde_yaml::Value` until evaluated.
 
 use anyhow::{bail, Context, Result};
 use indexmap::IndexMap;

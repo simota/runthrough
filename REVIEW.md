@@ -14,7 +14,7 @@ Flag as **Important** only when a change can:
 - Diverge from GitHub's expression semantics in `src/expr.rs` (loose equality and coercion, case-insensitive comparison, `&&`/`||` returning operands, `.*` filters, status functions driven by `Ctx.failed`/`cancelled`).
 - Change which jobs run or in what order: stage grouping and `-j` closure in `src/planner.rs`, matrix `include`/`exclude`, the trigger filter in `src/main.rs`, or `if:`/`continue-on-error`/`fail-fast` handling in `src/runner.rs`.
 - Let a secret reach stdout: any output path in `src/runner.rs` that does not go through `Logger::line`, or a change to `commands::Masks` (`add_secret`, `mask`) in `src/commands.rs` or to how secrets and `::add-mask::` values are registered with it.
-- Mis-propagate step state: `GITHUB_OUTPUT`/`ENV`/`PATH`/`STATE` file handling in `JobRun::exec_with`, env precedence (as listed in CLAUDE.md), or post steps not running in reverse order.
+- Mis-propagate step state: `GITHUB_OUTPUT`/`ENV`/`PATH`/`STATE` file handling in `JobRun::exec_with`, env precedence (`step_env_precedence` in `tests/e2e.rs`), or post steps not running in reverse order.
 - Write outside the job scratch root: `--bind` makes the workspace the user's real repository, `copy_repo` in `src/actions.rs` copies `.git`, and `src/backend.rs` relies on the scratch dir being mounted at the same absolute path in the container (the job volumes and copy mode keep those paths but are not shared with the host).
 - Change CLI behaviour scripts depend on: flag names or defaults in `Cli` (`src/main.rs`), exit codes, or the per-job summary line (`✅ CI / test: success`).
 
