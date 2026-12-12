@@ -13,21 +13,21 @@ static ROOT: LazyLock<String> = LazyLock::new(|| {
 });
 static FIXTURE: LazyLock<String> = LazyLock::new(|| format!("{}/tests/fixtures/repo", *ROOT));
 static EXE: LazyLock<PathBuf> = LazyLock::new(|| {
+    // The binary cargo built with this test sits in an ancestor of the test's
+    // own executable (target/<profile>/, whatever the layout below it). The
+    // baked path can name another checkout's binary when a checkout is copied
+    // with its target dir, so it is only the fallback.
     let baked = PathBuf::from(env!("CARGO_BIN_EXE_runthrough"));
-    if baked.exists() {
-        return baked;
-    }
-    // target/<profile>/deps/e2e-<hash> → target/<profile>/runthrough
     let exe = std::env::current_exe().unwrap();
     let found = exe
-        .parent()
-        .and_then(|d| d.parent())
-        .unwrap()
-        .join(baked.file_name().unwrap());
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join(baked.file_name().unwrap()))
+        .find(|p| p.is_file())
+        .unwrap_or(baked);
     assert!(
         found.exists(),
-        "runthrough binary not found at {} or {}",
-        baked.display(),
+        "runthrough binary not found at {}",
         found.display()
     );
     found
@@ -94,6 +94,14 @@ fn runthrough_full(args: &[&str]) -> (i32, String, String) {
 fn runthrough(args: &[&str]) -> (i32, String) {
     let (code, out, _) = runthrough_full(args);
     (code, out)
+}
+
+/// The tests run the binary built with them, not one at a path baked in by
+/// another checkout whose target dir was copied.
+#[test]
+fn tests_run_the_binary_built_with_them() {
+    let deps = std::env::current_exe().unwrap();
+    assert!(deps.starts_with(EXE.parent().unwrap()), "{}", EXE.display());
 }
 
 /// `-l` lists every job by stage; `-n` prints the stages of the triggered workflows.
