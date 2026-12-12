@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Print a hash of the working tree's content: tracked and untracked files not
 # ignored by .gitignore, staged or not. Equal hashes mean equal files.
+# Every file is hashed from an empty index: a copy of git's index would mark a
+# file rewritten in the same second with the same size as unchanged.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 index=$(mktemp)
 trap 'rm -f "$index"' EXIT
-git_index=$(git rev-parse --git-path index)
-[ -f "$git_index" ] && cp "$git_index" "$index" || rm -f "$index"
+rm -f "$index"
 GIT_INDEX_FILE=$index git add -A . >/dev/null 2>&1
 GIT_INDEX_FILE=$index git write-tree

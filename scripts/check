@@ -3,7 +3,8 @@
 # a short summary on stdout (what failed and why), the full output in
 # target/check/last.log, and the result stamped against the working tree's
 # content so a later edit makes it stale (scripts/check-gate reads the stamp).
-# Exit status: 0 all passed, 1 a stage failed.
+# Exit status: 0 all passed, 1 a stage failed. Formatting is applied, not
+# reported (CHECK_FMT=check to only check it).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,6 +16,7 @@ mkdir -p "$DIR"
 : >"$LOG"
 export RUST_BACKTRACE=0 CARGO_TERM_COLOR=never CARGO_TERM_PROGRESS_WHEN=never
 
+main() {
 tree=$(scripts/tree-hash)
 start=$(date +%s)
 failed=""
@@ -62,8 +64,14 @@ else
 fi
 
 if [ -z "$failed" ]; then
+    # Formatting is fixed, not reported: rustfmt's output is the only right
+    # answer, so a failure here would only cost another round. CI still runs
+    # `cargo fmt --check`. CHECK_FMT=check restores the read-only check.
     if run fmt "$CARGO" fmt --check; then
         echo "ok   fmt"
+    elif [ "${CHECK_FMT:-fix}" = fix ] && "$CARGO" fmt >>"$LOG" 2>&1; then
+        tree=$(scripts/tree-hash)
+        echo "ok   fmt (reformatted:$(grep -E '^Diff in ' "$DIR/fmt.out" | sed -E "s|^Diff in ($PWD/)?| |; s|:[0-9]+:\$||" | sort -u | tr -d '\n'))"
     else
         failed+=" fmt"
         echo "FAILED fmt (run \`cargo fmt\`); unformatted files:"
@@ -114,3 +122,8 @@ printf '%s fail%s %s\n' "$tree" "${failed// /,}" "$(date +%s)" >"$DIR/stamp"
 echo "FAILED:$failed (${elapsed}s, tree ${tree:0:12}); full log: $LOG"
 [[ $failed == *typecheck* ]] && echo "(fmt, clippy and test did not run)"
 exit 1
+}
+
+# The summary is also kept for scripts/check-gate, which quotes it.
+main | tee "$DIR/summary"
+exit "${PIPESTATUS[0]}"
