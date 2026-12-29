@@ -2,18 +2,26 @@ name: build
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       # Images like catthehacker/ubuntu:act-latest have no Rust.
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo build
       # The e2e tests run node actions; images like rust:1 lack node.
       - run: command -v node || (apt-get update -qq && apt-get install -y -qq nodejs >/dev/null)
-      - run: cargo test
+      - run: make check
+        env:
+          CHECK_FMT: check
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-output
+          path: target/check/
