@@ -29,6 +29,8 @@ A person reviews any change touching these, whatever the automated result:
 - `src/actions.rs` — clones and executes third-party action code into the shared action cache and copies the user's repository; a mistake runs the wrong code or writes into the user's tree.
 - `src/servers.rs` — listens on host ports (all interfaces for Apple containers) and writes uploaded caches and artifacts to disk; a path or bind mistake exposes or overwrites host files.
 - `tests/fixtures/` — the e2e tests' only input; weakening a fixture silently removes coverage.
+- `scripts/check`, `scripts/check-gate`, `scripts/tree-hash`, `.claude/settings.json`, `.github/workflows/`, `CLAUDE.md`, `REVIEW.md` — the gate itself; loosening it lets every later change through.
+- `Cargo.toml` — a new dependency runs in every user's build.
 
 ## Skip
 
@@ -39,7 +41,7 @@ Do not review (generated, vendored, or lock files):
 ## Nits
 
 - At most 3 Nits per review, after every Important finding.
-- Never flag what `rustfmt` or `clippy` (default lints) already enforce.
+- Never flag what `make check` already enforces.
 
 ## Evidence
 

@@ -11,6 +11,7 @@ const DOCS: &[&str] = &[
     "RUNBOOK.md",
     "README.md",
     "CHANGELOG.md",
+    ".github/pull_request_template.md",
 ];
 const AGENT_DOCS: &[&str] = &["CLAUDE.md", "REVIEW.md"];
 
@@ -144,4 +145,26 @@ fn every_source_file_starts_with_a_module_summary() {
         .map(|p| p.display().to_string())
         .collect();
     assert!(missing.is_empty(), "no `//!` summary: {missing:?}");
+}
+
+#[test]
+fn unfinished_work_is_not_noted_in_the_tree() {
+    let root =
+        std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    let root = Path::new(&root);
+    let note = Regex::new(r"\b(?:TOD[O]|FIXM[E]|HAC[K])\b").unwrap();
+    let mut files: Vec<_> = DOCS.iter().map(|d| root.join(d)).collect();
+    for dir in ["src", "tests", "scripts", ".github/workflows"] {
+        let entries = std::fs::read_dir(root.join(dir)).unwrap();
+        files.extend(entries.map(|e| e.unwrap().path()).filter(|p| p.is_file()));
+    }
+    let mut notes = Vec::new();
+    for file in &files {
+        for (n, line) in read(file).lines().enumerate() {
+            if note.is_match(line) {
+                notes.push(format!("{}:{}: {line}", file.display(), n + 1));
+            }
+        }
+    }
+    assert!(notes.is_empty(), "{}", notes.join("\n"));
 }
