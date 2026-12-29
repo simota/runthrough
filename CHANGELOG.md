@@ -16,6 +16,10 @@ Each release's section is published as its GitHub release notes (see [RUNBOOK.md
 
 - A job no longer waits for a tool cache lock that another job has already given up, which happened when a process was starting at that moment.
 
+### Security
+
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## 0.3.0
 
 ### Added
