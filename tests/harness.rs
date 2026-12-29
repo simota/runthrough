@@ -88,6 +88,7 @@ impl Repo {
             .current_dir(self.path())
             .env("CARGO", self.path().join("cargo"))
             .env_remove("CARGO_FLAGS")
+            .env_remove("CHECK_FMT")
             .output()
             .unwrap();
         (
@@ -102,6 +103,7 @@ impl Repo {
             .current_dir(self.path())
             .env("CARGO", self.path().join("cargo"))
             .env_remove("CARGO_FLAGS")
+            .env_remove("CHECK_FMT")
             .output()
             .unwrap();
         // Hook stderr reaches the agent too: it must stay empty.
