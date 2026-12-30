@@ -1,13 +1,17 @@
 name: build
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -23,5 +27,5 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: check-output
+          name: check-output-${{ matrix.os }}
           path: target/check/
