@@ -64,7 +64,24 @@ jobs:
           awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
           test -s notes.md || { echo "::error::CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}"; exit 1; }
           gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes
-      - name: Update the Homebrew formula
+
+  formula:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Commit the Homebrew formula to a branch
         run: |
           mkdir -p Formula
           python3 -I scripts/homebrew_formula.py "${GITHUB_REF_NAME#v}" dist > Formula/runthrough.rb
@@ -72,4 +89,22 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/runthrough.rb
           git commit -m "chore: update the Homebrew formula to ${GITHUB_REF_NAME#v}"
+          branch="formula/$GITHUB_REF_NAME-$GITHUB_RUN_ATTEMPT"
+          echo "branch=$branch" >> "$GITHUB_ENV"
+          git push origin "HEAD:refs/heads/$branch"
+      - name: Run the build workflow on that commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run build.yml --ref "$branch"
+          commit=$(git rev-parse HEAD)
+          run=
+          until test -n "$run"; do
+            sleep 5
+            run=$(gh run list --workflow build.yml --commit "$commit" --event workflow_dispatch --json databaseId --jq '.[0].databaseId // empty')
+          done
+          gh run watch "$run" --exit-status
+      - name: Move main to the checked commit
+        run: |
           git push origin HEAD:main
+          git push origin --delete "$branch"
