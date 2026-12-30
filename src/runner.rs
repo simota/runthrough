@@ -2119,6 +2119,14 @@ fn host_tool_cache(cfg: &Config, root: &Path) -> PathBuf {
     }
 }
 
+struct ToolCacheLock(std::fs::File);
+
+impl Drop for ToolCacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// An exclusive lock on the tool cache that `path` (its lock file) guards, or
 /// `None` once `cancelled`. Jobs and runthrough processes share a tool cache, and
 /// a `setup-*` action installing a version deletes and copies over any install
@@ -2128,7 +2136,7 @@ fn lock_tool_cache(
     path: &Path,
     waiting: impl FnOnce(),
     cancelled: impl Fn() -> bool,
-) -> std::io::Result<Option<std::fs::File>> {
+) -> std::io::Result<Option<ToolCacheLock>> {
     use std::fs::TryLockError;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -2141,7 +2149,7 @@ fn lock_tool_cache(
     let mut waiting = Some(waiting);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(Some(ToolCacheLock(file))),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(e),
         }
@@ -4577,6 +4585,19 @@ mod tests {
         assert!(lock_tool_cache(&path, || panic!("released"), || false)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn tool_cache_lock_is_released_while_a_child_still_holds_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linux.lock");
+        let lock = lock_tool_cache(&path, || panic!("free"), || false)
+            .unwrap()
+            .unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        assert!(lock_tool_cache(&path, || (), || true).unwrap().is_some());
+        drop(inherited);
     }
 
     #[test]
